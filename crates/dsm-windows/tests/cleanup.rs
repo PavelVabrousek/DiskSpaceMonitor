@@ -118,6 +118,18 @@ fn recycles_files_and_folders() {
 }
 
 #[test]
+fn recycles_folders_with_read_only_files() {
+    let s = Sandbox::new();
+    let file = s.file(r"project\.git\object");
+    let mut p = fs::metadata(&file).unwrap().permissions();
+    p.set_readonly(true);
+    fs::set_permissions(&file, p).unwrap();
+    let r = s.clean(&["project"], Method::Recycle, || {});
+    assert_eq!(outcomes(&r), [&Outcome::Removed], "{r:?}");
+    assert!(!s.0.join(r"data\project").exists());
+}
+
+#[test]
 fn deletes_read_only_files_and_leaves_link_targets() {
     let s = Sandbox::new();
     let (kept, read_only) = (s.file(r"kept\important.txt"), s.file(r"old\read-only.txt"));

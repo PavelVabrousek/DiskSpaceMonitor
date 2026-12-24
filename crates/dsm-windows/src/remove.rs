@@ -213,6 +213,17 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
 }
 
 fn recycle(path: &WinPath) -> Result<(), RecycleError> {
+    /// `COPYENGINE_E_ACCESS_DENIED_SRC`
+    const DENIED: u32 = 0x8027_0021;
+    match recycle_with(path, FOF_NOERRORUI) {
+        // Windows gives this answer for every folder with a read-only file inside, but only if
+        // it may not show errors. If there is a real problem, Windows now tells the user.
+        Err(RecycleError::System(e)) if e.code == DENIED => recycle_with(path, FILEOPERATION_FLAGS(0)),
+        r => r,
+    }
+}
+
+fn recycle_with(path: &WinPath, quiet: FILEOPERATION_FLAGS) -> Result<(), RecycleError> {
     const NAME: &str = "move to Recycle Bin";
     let p = text(path);
     let done = on_shell_thread(|| {
@@ -226,7 +237,7 @@ fn recycle(path: &WinPath) -> Result<(), RecycleError> {
                 op.SetOperationFlags(
                     FOF_NOCONFIRMATION
                         | FOF_SILENT
-                        | FOF_NOERRORUI
+                        | quiet
                         | FOF_WANTNUKEWARNING
                         | FOF_NO_CONNECTED_ELEMENTS
                         | FOFX_RECYCLEONDELETE
