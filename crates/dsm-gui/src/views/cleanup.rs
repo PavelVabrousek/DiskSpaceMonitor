@@ -15,6 +15,7 @@ use std::sync::atomic::Ordering::Relaxed;
 pub enum Request {
     Review,
     Run(Method, Figures),
+    BackUp,
     OpenLog,
     RecycleBin,
 }
@@ -157,6 +158,9 @@ fn ready(ui: &mut Ui, c: &mut Cleaning, state: &mut ListState, height: f32) -> (
             }
             if ui.add_enabled(f.items > 0, b).clicked() {
                 request = Some(Request::Run(Method::Recycle, f));
+            }
+            if ui.add_enabled(f.items > 0, Button::new(text::BACK_UP_BUTTON)).clicked() {
+                request = Some(Request::BackUp);
             }
             close = ui.button(text::CLOSE).clicked();
             clear = ui.button(text::CLEAR_LIST).clicked();

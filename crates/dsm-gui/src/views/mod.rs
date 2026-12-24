@@ -1,5 +1,6 @@
 //! The parts of the window. They draw the session and return what the user asked for.
 
+pub mod backup;
 pub mod bars;
 pub mod bin;
 pub mod choose;

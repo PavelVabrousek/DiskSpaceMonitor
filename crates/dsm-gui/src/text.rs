@@ -1,9 +1,11 @@
 //! Every text of the interface, in one place for translation.
 
 use crate::reclaim::Kind;
+use dsm_core::cleanup::backup::{After, Load, Refusal, Stop};
 use dsm_core::cleanup::known::{Known, Risk};
 use dsm_core::cleanup::{Figures, Method};
 use dsm_core::export::format_size;
+use dsm_core::restore::RestoreStop;
 use dsm_core::stats::Category;
 
 pub const APP: &str = "DiskSpaceMonitor";
@@ -110,9 +112,146 @@ pub const EMPTY_NOW: &str = "Empty now";
 pub const NO_LOG_FOLDER: &str = "The folder for the action log was not found, so nothing was removed";
 pub const LIST_CHANGED: &str = "The list has changed. Please check it again";
 pub const UNFINISHED: &str = "The last cleanup was interrupted";
-pub const UNFINISHED_TEXT: &str =
-    "The app closed while it worked on these items. Please check whether they still exist:";
+pub const UNFINISHED_TEXT: &str = "The app closed while it worked on these items. Please check whether they still exist. If a backup folder is \
+     listed, open it under \"Backups\" to continue:";
 pub const UNDERSTOOD: &str = "OK";
+
+pub const BACK_UP: &str = "Back up";
+pub const BACK_UP_BUTTON: &str = "Back up\u{2026}";
+pub const BACKUPS: &str = "Backups";
+pub const BACKUP_WHERE: &str = "Where should the copies go? An external drive is best.";
+pub const EXTERNAL: &str = "external drive";
+pub const NETWORK: &str = "network drive";
+pub const SAME_DISK: &str = "same disk as the originals";
+pub const OTHER_FOLDER: &str = "Another folder\u{2026}";
+pub const CHECKING_PLACE: &str = "Checking the destination\u{2026}";
+pub const ORIGINALS: &str = "After every copy was read back and compared:";
+pub const AFTER_RECYCLE: &str = "Move the originals to the Recycle Bin";
+pub const AFTER_KEEP: &str = "Keep the originals, only copy";
+pub const AFTER_DELETE: &str = "Delete the originals permanently";
+pub const START_BACKUP: &str = "Start backup";
+pub const BACK_UP_AND_DELETE: &str = "Back up and delete the originals";
+pub const SAME_DISK_WARNING: &str = "The copies would be on the same disk as the originals. If it fails, both are lost, and \
+     no space becomes free on it.";
+pub const COPYING: &str = "Copying and checking";
+pub const RESTORING: &str = "Restoring and checking";
+pub const EVERY_COPY_IS_CHECKED: &str = "Every copy is read back from the drive and compared.";
+pub const STOPPING_COPY: &str = "Stopping\u{2026}";
+pub const CONTINUE_LATER: &str = "Look at the rest\u{2026}";
+pub const CONTINUE: &str = "Continue\u{2026}";
+pub const BACKUPS_ABOUT: &str = "Open a backup to restore files from it, or to continue one that was interrupted.";
+pub const LOOKING_FOR_BACKUPS: &str = "Looking for backups on your drives\u{2026}";
+pub const NO_BACKUPS: &str = "No backup was found at the top of a drive. To make one, put files on the cleanup list and \
+     choose \"Back up\" there.";
+pub const CHOOSE_BACKUP: &str = "Choose a folder with a backup\u{2026}";
+pub const RESTORE_WHAT: &str = "What to restore:";
+pub const RESTORE_WHERE: &str = "Where to:";
+pub const TO_ORIGINAL: &str = "The original places";
+pub const TO_FOLDER: &str = "Another folder\u{2026}";
+pub const RESTORE_HINT: &str = "Existing files are never replaced, and the backup stays as it is.";
+pub const RESTORE: &str = "Restore";
+
+pub fn continues(folder: &str) -> String {
+    format!("Continues the backup in {folder}. Copies that are already there are checked and not made again.")
+}
+pub fn chosen_folder(path: &str) -> String {
+    format!("Chosen folder: {path}")
+}
+pub fn load(l: &Load) -> String {
+    format!("{} with {}, {}", items(l.items as u64), files(l.files), format_size(l.size))
+}
+pub fn encrypted(n: u64) -> String {
+    format!("Windows keeps {} encrypted for you. The copies will not be encrypted.", files(n))
+}
+pub fn backup_left_out(n: usize) -> String {
+    format!("{} on the list cannot be handled and will not be copied.", items(n as u64))
+}
+pub fn confirm_backup_delete(l: &Load) -> String {
+    format!(
+        "Back up {} and then permanently delete the originals? They do not go to the Recycle Bin. The backup will be \
+         the only copy.",
+        load(l)
+    )
+}
+pub fn refusal(r: &Refusal) -> String {
+    match r {
+        Refusal::InsideSource => "This folder is inside something you want to back up. Choose another one.".into(),
+        Refusal::NotSuitable => "Backups cannot be stored there.".into(),
+        Refusal::NoSpace { needed, free } => {
+            format!("Not enough space: {} needed, {} free.", format_size(*needed), format_size(*free))
+        }
+        Refusal::TooLarge(list) => {
+            let first: Vec<String> = list.iter().take(3).map(ToString::to_string).collect();
+            let more = if list.len() > 3 { ", \u{2026}" } else { "" };
+            format!(
+                "This drive uses FAT32, which cannot hold files over 4 GB: {}{more}. Take them off the list, or choose \
+                 another drive.",
+                first.join(", ")
+            )
+        }
+        Refusal::NothingToDo => "Nothing on the list can be backed up.".into(),
+        Refusal::System(e) => format!("This folder cannot be used: {e}"),
+    }
+}
+pub fn copying(what: &str, done: u64, all: u64, size: &str, all_size: &str) -> String {
+    format!("{what}: {} of {}, {size} of {all_size}", thousands(done), files(all))
+}
+pub fn backed_up(after: After, n: usize, all: u64) -> String {
+    let what = format!("{} with {}", items(n as u64), files(all));
+    match after {
+        After::Recycle => format!("Backed up and moved to the Recycle Bin: {what}"),
+        After::Delete => format!("Backed up and deleted: {what}"),
+        After::Keep => format!("Backed up: {what}. The originals are still there."),
+    }
+}
+pub fn backup_stopped(s: &Stop) -> String {
+    match s {
+        Stop::Cancelled => "You stopped the backup.".into(),
+        Stop::Drive(e) if matches!(e.code, 39 | 112) => "The backup stopped, because the drive is full.".into(),
+        Stop::Drive(e) => format!("The backup stopped, because the drive does not work or was removed: {e}"),
+        Stop::Log(e) => format!("The backup stopped, because the action log could not be written. {e}"),
+    }
+}
+pub fn not_finished(n: usize) -> String {
+    format!("{} not finished. The originals are all still there, and the backup can continue.", items(n as u64))
+}
+pub fn backup_is_in(folder: &str) -> String {
+    format!("The backup is in {folder}")
+}
+pub fn originals_stay(n: usize) -> String {
+    format!("{} stayed, or could only be removed in part:", items(n as u64))
+}
+pub fn made_at(time: &str) -> String {
+    format!("Started {} UTC", time.trim_end_matches('Z').replace('T', " "))
+}
+pub fn unfinished_backup(n: usize) -> String {
+    format!("This backup is not finished: {} left.", items(n as u64))
+}
+pub fn to_folder(path: &str) -> String {
+    format!("Another folder: {path}")
+}
+pub fn restored(n: u64, size: &str) -> String {
+    format!("Restored: {}, {size}", files(n))
+}
+pub fn there(n: u64) -> String {
+    format!("{} already in place and unchanged.", files(n))
+}
+pub fn renamed(n: usize) -> String {
+    format!("{} got a new name, because another file has the old one:", files(n as u64))
+}
+pub fn not_restored(n: usize) -> String {
+    format!("{} could not be restored:", items(n as u64))
+}
+pub fn restore_stopped(s: &RestoreStop) -> String {
+    match s {
+        RestoreStop::Cancelled => "You stopped before everything was restored.".into(),
+        RestoreStop::NoSpace { drive, needed, free } => {
+            format!("Not enough space on {drive}: {} needed, {} free.", format_size(*needed), format_size(*free))
+        }
+        RestoreStop::Drive(e) => format!("Stopped, because a drive does not work or is missing: {e}"),
+        RestoreStop::Log(e) => format!("Stopped, because the action log could not be written: {e}"),
+    }
+}
 
 pub const RECLAIM: &str = "Free up space";
 pub const RECLAIM_HINT: &str = "Nothing is selected for you, and nothing is removed without a review.";

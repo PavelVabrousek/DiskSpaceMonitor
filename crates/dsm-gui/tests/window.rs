@@ -35,6 +35,10 @@ struct Disk {
     in_use: Mutex<Option<String>>,
     /// Contents depend on this text, which is the path unless given here.
     contents: Mutex<BTreeMap<String, String>>,
+    /// Files that the window wrote.
+    written: Mutex<BTreeMap<String, Vec<u8>>>,
+    /// Writing stops after this many bytes, as if the drive was full.
+    room: Mutex<Option<usize>>,
 }
 
 impl Disk {
@@ -224,6 +228,10 @@ impl OpenContent for Open<'_> {
     }
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize, SysError> {
         let n = (self.facts()?.logical.saturating_sub(offset)).min(buf.len() as u64) as usize;
+        if let Some(d) = self.0.written.lock().unwrap().get(&self.1) {
+            buf[..n].copy_from_slice(&d[offset as usize..offset as usize + n]);
+            return Ok(n);
+        }
         buf[..n].fill(self.2);
         // The path is part of the contents, so other files differ.
         let id = self.0.contents.lock().unwrap().get(&self.1).cloned().unwrap_or_else(|| self.1.clone());
@@ -242,6 +250,96 @@ impl ContentReader for Disk {
         let o = Open(self, path.to_string(), 7);
         o.facts()?;
         Ok(Box::new(o))
+    }
+}
+
+/// A file that is being written, and then checked.
+struct Part<'a>(Open<'a>, bool);
+
+impl Drop for Part<'_> {
+    fn drop(&mut self) {
+        if !self.1 {
+            self.0.0.take(&self.0.1);
+            self.0.0.written.lock().unwrap().remove(&self.0.1);
+        }
+    }
+}
+
+impl Disk {
+    fn put(&self, path: &str, data: &[u8], days: i64) {
+        self.take(path);
+        self.file(path, data.len() as u64, days);
+        self.written.lock().unwrap().insert(path.into(), data.into());
+    }
+}
+
+impl<'a> NewFile<'a> for Part<'a> {
+    fn write(&mut self, data: &[u8]) -> Result<(), SysError> {
+        if let Some(room) = &mut *self.0.0.room.lock().unwrap() {
+            let full = SysError { operation: "write file", path: self.0.1.clone(), code: 112 };
+            *room = room.checked_sub(data.len()).ok_or(full)?;
+        }
+        self.0.0.written.lock().unwrap().get_mut(&self.0.1).unwrap().extend_from_slice(data);
+        Ok(())
+    }
+    fn finish(self: Box<Self>) -> Result<Box<dyn WrittenFile + 'a>, SysError> {
+        let data = self.0.0.written.lock().unwrap()[&self.0.1].clone();
+        self.0.0.put(&self.0.1, &data, 0);
+        Ok(self)
+    }
+}
+
+impl OpenContent for Part<'_> {
+    fn facts(&self) -> Result<ContentFacts, SysError> {
+        self.0.facts()
+    }
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize, SysError> {
+        self.0.read_at(offset, buf)
+    }
+    fn has_extra_data(&self) -> Result<bool, SysError> {
+        Ok(false)
+    }
+}
+
+impl WrittenFile for Part<'_> {
+    fn keep_as(&mut self, path: &WinPath, stamp: &Stamp) -> Result<(), SysError> {
+        let (disk, to) = (self.0.0, path.to_string());
+        if disk.find(&to).is_some() {
+            return Err(SysError { operation: "name file", path: to, code: 183 });
+        }
+        disk.take(&self.0.1);
+        let data = disk.written.lock().unwrap().remove(&self.0.1).unwrap();
+        disk.put(&to, &data, (disk.now - stamp.modified / 10_000_000) / 86400);
+        self.1 = true;
+        Ok(())
+    }
+}
+
+impl Writer for Disk {
+    fn create_folder(&self, path: &WinPath) -> Result<bool, SysError> {
+        let p = path.to_string();
+        if self.find(&p).is_some() || p.len() <= 3 {
+            return Ok(false);
+        }
+        self.file(&format!(r"{p}\x"), 0, 0);
+        self.take(&format!(r"{p}\x"));
+        Ok(true)
+    }
+    fn create_part<'a>(&'a self, path: &WinPath) -> Result<Box<dyn NewFile<'a> + 'a>, SysError> {
+        self.put(&path.to_string(), &[], 0);
+        Ok(Box::new(Part(Open(self, path.to_string(), 0), false)))
+    }
+    fn stamp_folder(&self, _: &WinPath, _: &Stamp) -> Result<(), SysError> {
+        Ok(())
+    }
+    fn append(&self, path: &WinPath, data: &[u8]) -> Result<(), SysError> {
+        let p = path.to_string();
+        let old = self.written.lock().unwrap().get(&p).cloned().unwrap_or_default();
+        self.put(&p, &[&old, data].concat(), 0);
+        Ok(())
+    }
+    fn open_direct(&self, path: &WinPath) -> Result<Box<dyn OpenContent + '_>, SysError> {
+        self.open_content(path, Guard::None)
     }
 }
 
@@ -276,9 +374,14 @@ impl VolumeProvider for Disk {
             file_table: Some(400 * MB),
             cluster: 4096,
             disk: Some(total_gb as u32),
-            external: false,
+            external: root == r"E:\",
         };
-        vec![drive(r"C:\", "System", 96, 18), drive(r"D:\", "Photos", 2000, 1240), drive(r"G:\", "Cloud", 96, 18)]
+        vec![
+            drive(r"C:\", "System", 96, 18),
+            drive(r"D:\", "Photos", 2000, 1240),
+            drive(r"E:\", "Backup stick", 128, 90),
+            drive(r"G:\", "Cloud", 96, 18),
+        ]
     }
     fn resolve_root(&self, path: &WinPath) -> Result<RootInfo, SysError> {
         let volume = self.volumes().into_iter().find(|v| path.to_string().starts_with(&v.root)).unwrap();
@@ -343,6 +446,7 @@ impl Test {
             remover: disk.clone(),
             contents: disk.clone(),
             bin: disk.clone(),
+            writer: disk.clone(),
             places: Arc::new(Places {
                 whole: vec![r"C:\Windows".into()],
                 profiles: Some(r"C:\Users".into()),
@@ -757,4 +861,125 @@ fn other_finds_go_to_the_cleanup_list() {
     t.h.step();
     t.settle();
     assert!(t.row(r"C:\Users\Sam\Old project").is_some());
+}
+
+/// Puts the duplicates and one folder on the list, and opens the backup dialog.
+fn ready_to_back_up(theme: Theme) -> Test {
+    let mut t = Test::scanned(theme);
+    for r in ["Users, ", "Sam, ", "Desktop, "] {
+        t.click(&t.row(r).unwrap());
+        t.press(Key::ArrowRight);
+    }
+    t.collect(&["Prague backup, ", "New folder, "]);
+    t.click("Back up\u{2026}");
+    t
+}
+
+const BACKED_UP: &str = r"C\Users\Sam\Desktop\Prague backup\Gate.jpg";
+const GATE: &str = r"C:\Users\Sam\Desktop\Prague backup\Gate.jpg";
+
+fn backup_folder(t: &Test) -> String {
+    let folders = t.disk.folders.lock().unwrap();
+    let name = folders[r"E:\"].iter().find(|i| i.0.starts_with("DiskSpaceMonitor backup ")).unwrap();
+    format!(r"E:\{}", name.0)
+}
+
+#[test]
+fn backup_moves_the_originals_and_restores_them() {
+    for (theme, name) in [(Theme::Light, "light"), (Theme::Dark, "dark")] {
+        let mut t = ready_to_back_up(theme);
+        t.picture(&format!("backup-drives-{name}"));
+        assert!(t.row("external drive").is_some() && t.row("same disk as the originals").is_some());
+        t.click("E:  Backup stick");
+        assert!(t.row("2 items with 4 files, 10.0 MB").is_some());
+        t.picture(&format!("backup-ready-{name}"));
+        t.click("Start backup");
+        t.until("the backup", |t| t.row("Backed up and moved to the Recycle Bin: 2 items with 4 files").is_some());
+        t.picture(&format!("backup-done-{name}"));
+        let folder = backup_folder(&t);
+        assert!(t.disk.find(GATE).is_none());
+        assert!(t.disk.find(&format!(r"{folder}\{BACKED_UP}")).is_some());
+        t.click("Close");
+        assert!(t.row("Prague backup, ").is_none(), "the tree still shows the folder");
+        assert!(t.h.query_by_label("Cleanup list").is_some(), "the list still has the items");
+
+        t.click("Backups");
+        t.picture(&format!("backups-{name}"));
+        t.click(&folder);
+        assert!(t.row("This backup is not finished").is_none());
+        t.click(r"C:\Users\Sam\Desktop\New folder");
+        t.picture(&format!("restore-{name}"));
+        t.click("Restore");
+        t.until("the files", |t| t.row("Restored: 3 files, 7.0 MB").is_some());
+        t.settle();
+        t.picture(&format!("restored-{name}"));
+        t.click("Close");
+        assert!(t.disk.find(GATE).is_some());
+        assert!(t.row("Prague backup, ").is_some(), "the tree does not show the restored folder");
+        assert!(t.row("New folder, ").is_none());
+    }
+}
+
+#[test]
+fn copy_only_and_delete_after_confirmation() {
+    let mut t = ready_to_back_up(Theme::Light);
+    t.click("E:  Backup stick");
+    t.click("Delete the originals permanently");
+    t.click("Start backup");
+    assert!(t.disk.folders.lock().unwrap().get(r"E:\").is_none(), "nothing may start before the confirmation");
+    t.picture("backup-delete-light");
+    t.click("Cancel");
+    t.click("Keep the originals, only copy");
+    t.click("Start backup");
+    t.until("the backup", |t| t.row("Backed up: 2 items with 4 files. The originals are still there").is_some());
+    assert!(t.disk.find(GATE).is_some());
+}
+
+#[test]
+fn full_drive_stops_and_the_backup_continues() {
+    let mut t = ready_to_back_up(Theme::Light);
+    t.click("E:  Backup stick");
+    // Fills up in the second item.
+    *t.disk.room.lock().unwrap() = Some(8 * MB as usize);
+    t.click("Start backup");
+    t.until("the stop", |t| t.row("because the drive is full").is_some());
+    t.settle();
+    assert!(t.row("1 item not finished").is_some());
+    t.picture("backup-stopped-light");
+    assert!(t.disk.find(GATE).is_none(), "the first item was complete");
+    assert!(t.disk.find(r"C:\Users\Sam\Desktop\New folder\Song.flac").is_some());
+    *t.disk.room.lock().unwrap() = None;
+    t.click("Look at the rest\u{2026}");
+    assert!(t.row("This backup is not finished: 1 item left").is_some());
+    t.picture("backup-unfinished-light");
+    t.click("Continue\u{2026}");
+    assert!(t.row("Continues the backup in").is_some());
+    t.click("Start backup");
+    t.until("the backup", |t| t.row("Backed up and moved to the Recycle Bin: 1 item with 1 file").is_some());
+    t.settle();
+    assert!(t.disk.find(r"C:\Users\Sam\Desktop\New folder\Song.flac").is_none());
+    t.click("Close");
+    assert!(t.row("New folder, ").is_none());
+}
+
+#[test]
+fn unusable_places_are_explained() {
+    let mut t = Test::scanned(Theme::Light);
+    for r in ["Users, ", "Sam, "] {
+        t.click(&t.row(r).unwrap());
+        t.press(Key::ArrowRight);
+    }
+    t.collect(&["Videos, "]);
+    t.click("Back up\u{2026}");
+    // The fake folder dialog answers with the folder that is to be backed up.
+    t.click("Another folder\u{2026}");
+    t.until("the check", |t| t.row("This folder is inside something you want to back up").is_some());
+    t.click("C:  System");
+    assert!(t.row("The copies would be on the same disk").is_some());
+    t.picture("backup-same-disk-light");
+    t.click("Close");
+    t.click("Backups");
+    assert!(t.row("No backup was found").is_some());
+    t.click("Choose a folder with a backup\u{2026}");
+    t.until("the answer", |t| t.row("no backup that this version can read").is_some() || t.row("not found").is_some());
 }
