@@ -5,6 +5,7 @@
 //! removed. Each step has its own type that only this module can create, so code that skips a
 //! step does not compile.
 
+use crate::duplicates::Duplicates;
 use crate::log::{ActionLog, Event, Kind};
 use crate::path::WinPath;
 use crate::platform::*;
@@ -14,6 +15,9 @@ use crate::tree::{NodeId, SizeMode, Tree, flag};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+mod kept;
+pub mod known;
 
 /// Proof that all checks were done. Removing calls ask for it; only this module can make one.
 #[derive(Debug)]
@@ -35,6 +39,14 @@ pub enum Problem {
     Missing,
     /// Windows would delete it permanently instead of moving it to the Recycle Bin.
     CannotRecycle,
+    /// No other copy of the duplicate would stay, or it cannot be confirmed any more.
+    LastCopy,
+    /// The list contains every copy of a file or folder from the duplicate search.
+    AllCopies,
+    /// In a folder in which the user wants to keep all copies.
+    Shielded,
+    /// The program that owns these files is running.
+    Running,
     /// The action log could not be written, so nothing was touched.
     Log(String),
     System(SysError),
@@ -50,6 +62,10 @@ impl fmt::Display for Problem {
             Self::Changed => "changed since the scan",
             Self::Missing => "no longer there",
             Self::CannotRecycle => "Windows cannot move it to the Recycle Bin",
+            Self::LastCopy => "no other copy would stay, or it changed since the duplicate search",
+            Self::AllCopies => "every copy of a duplicate file would go; clear the duplicate search to allow this",
+            Self::Shielded => "in a folder whose copies you protected",
+            Self::Running => "the program is running; close it first",
             Self::Log(e) => return write!(f, "the action log could not be written: {e}"),
             // 32: open in another program. 33: a part is locked.
             Self::System(e) if matches!(e.code, 32 | 33) => "in use by another program",
@@ -59,8 +75,14 @@ impl fmt::Display for Problem {
     }
 }
 
+impl From<SysError> for Problem {
+    fn from(e: SysError) -> Self {
+        if matches!(e.code, 2 | 3) { Self::Missing } else { Self::System(e) }
+    }
+}
+
 fn system(e: SysError) -> Problem {
-    if matches!(e.code, 2 | 3) { Problem::Missing } else { Problem::System(e) }
+    e.into()
 }
 
 // ---- the list -----------------------------------------------------------------------------
@@ -69,6 +91,10 @@ fn system(e: SysError) -> Problem {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CleanupList {
     nodes: Vec<NodeId>,
+    set: HashSet<NodeId>,
+    /// Items that were in a duplicate group when they were added. They can go only while
+    /// another copy stays, even if the group is not known any more.
+    copies: HashSet<NodeId>,
 }
 
 impl CleanupList {
@@ -80,7 +106,7 @@ impl CleanupList {
     pub fn covering(&self, t: &Tree, n: NodeId) -> Option<NodeId> {
         let mut at = Some(n);
         while let Some(x) = at {
-            if self.nodes.contains(&x) {
+            if self.set.contains(&x) {
                 return Some(x);
             }
             at = t.parent(x);
@@ -88,12 +114,26 @@ impl CleanupList {
         None
     }
 
-    /// Adds an item. Items inside it leave the list, because it includes them.
-    pub fn add(&mut self, t: &Tree, places: &Places, n: NodeId) -> Result<(), Problem> {
+    pub fn contains(&self, n: NodeId) -> bool {
+        self.set.contains(&n)
+    }
+
+    /// Adds an item. Items inside it leave the list, because it includes them. A copy from
+    /// `found` is refused if no other copy would stay.
+    pub fn add(&mut self, t: &Tree, places: &Places, found: &Duplicates, n: NodeId) -> Result<(), Problem> {
         if let Some(p) = first_look(t, places, n) {
             return Err(p);
         }
         if self.covering(t, n).is_none() {
+            if let Some(g) = found.group_of(n) {
+                if found.is_shielded(&t.path(n)) {
+                    return Err(Problem::Shielded);
+                }
+                if !g.copies().iter().any(|c| c.node != n && self.covering(t, c.node).is_none()) {
+                    return Err(Problem::LastCopy);
+                }
+                self.copies.insert(n);
+            }
             let within = |x: NodeId| {
                 let mut at = t.parent(x);
                 while let Some(p) = at {
@@ -104,24 +144,37 @@ impl CleanupList {
                 }
                 false
             };
-            self.nodes.retain(|x| !within(*x));
+            if t.has(n, flag::DIR) {
+                self.retain(|x| !within(x));
+            }
             self.nodes.push(n);
+            self.set.insert(n);
         }
         Ok(())
     }
 
+    fn retain(&mut self, stays: impl Fn(NodeId) -> bool) {
+        self.nodes.retain(|x| stays(*x));
+        self.set.retain(|x| stays(*x));
+        self.copies.retain(|x| stays(*x));
+    }
+
     pub fn take_off(&mut self, n: NodeId) {
-        self.nodes.retain(|x| *x != n);
+        self.retain(|x| x != n);
+    }
+
+    pub fn take_off_all(&mut self, gone: &HashSet<NodeId>) {
+        self.retain(|x| !gone.contains(&x));
     }
 
     pub fn clear(&mut self) {
-        self.nodes.clear();
+        *self = Self::default();
     }
 
     /// Drops items that a rescan replaced. Returns how many.
     pub fn drop_outdated(&mut self, t: &Tree) -> usize {
         let before = self.nodes.len();
-        self.nodes.retain(|n| !t.has(*n, flag::REMOVED | flag::EXCLUDED));
+        self.retain(|n| !t.has(n, flag::REMOVED | flag::EXCLUDED));
         before - self.nodes.len()
     }
 }
@@ -218,9 +271,16 @@ pub struct PlanItem {
     inside: Vec<Inside>,
     volume: String,
     linked: Vec<Linked>,
+    /// Set for a duplicate.
+    kept: Option<kept::Kept>,
 }
 
 impl PlanItem {
+    /// For a duplicate, the copy that stays.
+    pub fn keeper(&self) -> Option<&WinPath> {
+        self.kept.as_ref()?.first()
+    }
+
     /// Paths of everything inside a folder.
     pub fn contents(&self) -> impl ExactSizeIterator<Item = &WinPath> {
         self.inside.iter().map(|i| &i.path)
@@ -234,8 +294,20 @@ pub struct DraftPlan {
 }
 
 impl DraftPlan {
-    pub fn new(t: &Tree, places: &Places, list: &CleanupList) -> Self {
-        let items = list.nodes.iter().map(|&n| Self::item(t, places, n)).collect();
+    pub fn new(t: &Tree, places: &Places, list: &CleanupList, found: &Duplicates) -> Self {
+        let mut items: Vec<PlanItem> = list.nodes.iter().map(|&n| Self::item(t, places, n)).collect();
+        for i in &mut items {
+            if list.copies.contains(&i.node) || found.group_of(i.node).is_some() {
+                let kept = kept::Kept::of(t, list, found, i.node);
+                if found.is_shielded(&i.path) {
+                    i.problem.get_or_insert(Problem::Shielded);
+                } else if kept.is_none() {
+                    i.problem.get_or_insert(Problem::LastCopy);
+                }
+                i.kept = kept;
+            }
+        }
+        kept::leave_one_of_each(t, list, found, &mut items);
         Self { items }
     }
 
@@ -293,6 +365,7 @@ impl DraftPlan {
             inside,
             volume: t.root_of(n).map(|r| r.volume.root.clone()).unwrap_or_default(),
             linked,
+            kept: None,
             path,
         }
     }
@@ -315,23 +388,23 @@ pub struct ReviewedPlan {
 }
 
 /// Compares the plan with the disk. `None` if cancelled.
-pub fn review(
-    mut draft: DraftPlan,
-    remover: &dyn Remover,
-    reader: &dyn DirectoryReader,
-    probe: &dyn FileProbe,
-    places: &Places,
-    cancel: &CancelToken,
-) -> Option<ReviewedPlan> {
+pub fn review(mut draft: DraftPlan, tools: &Tools<'_>, cancel: &CancelToken) -> Option<ReviewedPlan> {
+    let Tools { platform, remover, contents, places } = *tools;
     // How many names of each file the plan removes, and how many the file has.
     let mut names: HashMap<u128, (u32, u32)> = HashMap::new();
-    let links = |l: &Linked| probe.probe(&l.path).map_or(u32::MAX, |f| f.links);
+    let links = |l: &Linked| platform.probe(&l.path).map_or(u32::MAX, |f| f.links);
     for i in &mut draft.items {
         if i.problem.is_none() {
             i.problem = check(i, remover, Purpose::Look, places).err();
         }
         if i.problem.is_none() && i.is_dir {
-            i.problem = compare_folder(i, reader, cancel).err();
+            i.problem = compare_folder(i, platform, cancel).err();
+        }
+        if i.problem.is_none()
+            && let Some(k) = &mut i.kept
+            && !k.look(contents)
+        {
+            i.problem = Some(Problem::LastCopy);
         }
         if i.problem.is_some() {
             continue;
@@ -497,6 +570,7 @@ pub struct CleanupReport {
 pub struct Tools<'a> {
     pub platform: &'a dyn ScanPlatform,
     pub remover: &'a dyn Remover,
+    pub contents: &'a dyn ContentReader,
     pub places: &'a Places,
 }
 
@@ -582,6 +656,14 @@ fn remove(i: &PlanItem, method: Method, tools: &Tools<'_>) -> Outcome {
     let held = match checked() {
         Ok(h) => h,
         Err(p) => return Outcome::Skipped(p),
+    };
+    // Nobody can change or delete the copy that stays until this one is gone.
+    let _guard = match &i.kept {
+        None => None,
+        Some(k) => match k.guard(tools.contents, &held.facts().real_path) {
+            Some(g) => Some(g),
+            None => return Outcome::Skipped(Problem::LastCopy),
+        },
     };
     let permit = Permit(());
     match method {

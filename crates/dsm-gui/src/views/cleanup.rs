@@ -231,6 +231,11 @@ fn item(ui: &mut Ui, i: &PlanItem, rect: egui::Rect, open: bool, p: &Palette) ->
             r.widget_info(|| WidgetInfo::labeled(Role::Label, true, format!("{path}: {t}")));
             r.on_hover_text(t);
         }
+        None if i.keeper().is_some() => {
+            let t = text::keeps(&i.keeper().map(ToString::to_string).unwrap_or_default());
+            line(ui.painter(), note, Align2::RIGHT_CENTER, text::DUPLICATE, 12.5, p.quiet);
+            ui.interact(note, id.with("note"), Sense::hover()).on_hover_text(t);
+        }
         None if i.is_dir => {
             line(ui.painter(), note, Align2::RIGHT_CENTER, &text::files(i.files), 12.5, p.quiet);
         }

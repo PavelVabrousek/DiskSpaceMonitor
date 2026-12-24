@@ -5,9 +5,11 @@
 #![forbid(unsafe_code)]
 
 pub mod cleanup;
+pub mod duplicates;
 pub mod exclude;
 pub mod export;
 pub mod filter;
+pub mod finds;
 pub mod log;
 pub mod path;
 pub mod platform;

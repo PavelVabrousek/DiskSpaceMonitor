@@ -2,7 +2,7 @@
 
 use crate::handle::{Handle, verbatim};
 use dsm_core::path::WinPath;
-use dsm_core::protect::Places;
+use dsm_core::protect::{Folders, Places};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use windows::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES};
@@ -69,7 +69,20 @@ pub fn places() -> Places {
     itself = itself.into_iter().flat_map(both).collect();
     whole.sort();
     whole.dedup();
-    Places { whole, itself, profiles: known(&FOLDERID_UserProfiles).or_else(|| Some(r"C:\Users".into())) }
+    Places {
+        whole,
+        itself,
+        profiles: known(&FOLDERID_UserProfiles).or_else(|| Some(r"C:\Users".into())),
+        app_data: known(&FOLDERID_ProgramData).into_iter().collect(),
+        folders: Folders {
+            profile: known(&FOLDERID_Profile),
+            local: known(&FOLDERID_LocalAppData),
+            roaming: known(&FOLDERID_RoamingAppData),
+            downloads: known(&FOLDERID_Downloads),
+            program_data: known(&FOLDERID_ProgramData),
+            windows: known(&FOLDERID_Windows),
+        },
+    }
 }
 
 /// Where the action log is kept.

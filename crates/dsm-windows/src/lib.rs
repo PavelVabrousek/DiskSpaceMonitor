@@ -5,6 +5,7 @@
 #![cfg(windows)]
 #![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
 
+mod content;
 mod dir;
 mod handle;
 mod places;
@@ -34,6 +35,12 @@ impl DirectoryReader for Windows {
 impl FileProbe for Windows {
     fn probe(&self, path: &WinPath) -> Result<FileFacts, SysError> {
         handle::probe(path)
+    }
+}
+
+impl ContentReader for Windows {
+    fn open_content(&self, path: &WinPath, guard: Guard) -> Result<Box<dyn OpenContent + '_>, SysError> {
+        Ok(Box::new(content::open(path, guard)?))
     }
 }
 
@@ -78,5 +85,9 @@ impl Shell for Windows {
 
     fn pick_folder(&self) -> Option<WinPath> {
         shell::pick_folder()
+    }
+
+    fn storage_settings(&self) -> Result<(), SysError> {
+        shell::open(&WinPath::from("ms-settings:storagesense"))
     }
 }

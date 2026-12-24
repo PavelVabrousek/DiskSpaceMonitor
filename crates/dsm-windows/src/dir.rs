@@ -129,6 +129,8 @@ fn parse(buf: &[u8], format: Format, out: &mut Listing) -> Option<()> {
                 modified: u64_at(r, 24)? as i64,
                 // All ones means "no ID" according to MS-FSCC.
                 file_id: if file_id == u128::MAX || file_id == u128::from(u64::MAX) { 0 } else { file_id },
+                // Created, written and changed. The last access, at 16, is not reliable.
+                touched: (u64_at(r, 8)? as i64).max(u64_at(r, 24)? as i64).max(u64_at(r, 32)? as i64),
             });
         }
         if next == 0 {

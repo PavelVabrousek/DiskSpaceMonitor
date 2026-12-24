@@ -3,11 +3,14 @@
 #![cfg(windows)]
 #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
 
+use dsm_core::cleanup::known::{Known, clean, look};
 use dsm_core::cleanup::*;
+use dsm_core::duplicates::*;
+use dsm_core::filter::TICKS_PER_DAY;
 use dsm_core::log::ActionLog;
 use dsm_core::path::WinPath;
 use dsm_core::platform::*;
-use dsm_core::protect::Places;
+use dsm_core::protect::{Folders, Places};
 use dsm_core::scan::*;
 use dsm_core::tree::*;
 use dsm_windows::Windows;
@@ -34,12 +37,24 @@ impl Sandbox {
     fn file(&self, name: &str) -> PathBuf {
         let p = self.0.join("data").join(name);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
-        fs::write(&p, vec![7u8; 10_000]).unwrap();
+        // Different files must not be duplicates of each other.
+        let seed = name.bytes().fold(0u8, u8::wrapping_add);
+        fs::write(&p, vec![seed; 10_000]).unwrap();
         p
     }
 
     /// Scans, reviews and removes `names`, all below the sandbox.
     fn clean(&self, names: &[&str], method: Method, between: impl FnOnce()) -> CleanupReport {
+        self.clean_duplicates(names, method, |_| {}, between)
+    }
+
+    fn clean_duplicates(
+        &self,
+        names: &[&str],
+        method: Method,
+        found: impl FnOnce(&Duplicates),
+        between: impl FnOnce(),
+    ) -> CleanupReport {
         let s = Scan::start(Arc::new(Windows), &[wide(&self.0)], ScanOptions::default(), CancelToken::default());
         let s = s.unwrap();
         let tree = s.tree.clone();
@@ -47,22 +62,25 @@ impl Sandbox {
         let t = tree.read().unwrap();
         // Protects everything on the computer except the sandbox, on top of the real rules.
         let places = Places { itself: vec![wide(&self.0)], ..dsm_windows::places() };
+        let search = Search::new(&t, &places, &Options { min_size: 1, app_data: false }, Vec::new());
+        let copies = search.run(&Windows, &SearchProgress::default(), &CancelToken::default()).unwrap();
+        found(&copies);
         let mut list = CleanupList::default();
         for n in names {
             let path = wide(&self.0.join("data").join(n));
             let node = t.descendants(NodeId::TOP).find(|x| t.path(*x) == path).unwrap();
-            list.add(&t, &places, node).unwrap();
+            list.add(&t, &places, &copies, node).unwrap();
         }
-        let draft = DraftPlan::new(&t, &places, &list);
+        let draft = DraftPlan::new(&t, &places, &list, &copies);
         let cancel = CancelToken::default();
-        let plan = review(draft, &Windows, &Windows, &Windows, &places, &cancel).unwrap();
+        let tools = Tools { platform: &Windows, remover: &Windows, contents: &Windows, places: &places };
+        let plan = review(draft, &tools, &cancel).unwrap();
         for i in plan.items() {
             assert!(i.path.is_within(&wide(&self.0)), "outside the sandbox: {i:?}");
             assert_eq!(i.problem, None, "{i:?}");
         }
         between();
         let seen = plan.figures();
-        let tools = Tools { platform: &Windows, remover: &Windows, places: &places };
         let mut log = ActionLog::open(&self.0.join("log").join("actions.jsonl")).unwrap();
         run(plan.approve(method, seen).unwrap(), &tools, &mut log, &CleanupProgress::default(), &cancel)
     }
@@ -165,4 +183,79 @@ fn system_places_are_known() {
     }
     assert!(!p.protects(&format!(r"{home}\Documents\x.txt").as_str().into()));
     assert!(dsm_windows::log_path().unwrap().ends_with(r"DiskSpaceMonitor\actions.jsonl"));
+}
+
+#[test]
+fn finds_and_removes_real_duplicates() {
+    for method in [Method::Recycle, Method::Delete] {
+        let s = Sandbox::new();
+        let (a, b, c) = (s.file("a.bin"), s.file(r"sub\b.bin"), s.file("c.bin"));
+        let mut data: Vec<u8> = (0..3_000_000u32).map(|i| (i / 5) as u8).collect();
+        fs::write(&a, &data).unwrap();
+        fs::write(&b, &data).unwrap();
+        // The same size, first and last block, but one other byte in the middle.
+        data[1_500_000] ^= 1;
+        fs::write(&c, &data).unwrap();
+        fs::hard_link(&a, a.with_file_name("other name.bin")).unwrap();
+        let check = |d: &Duplicates| {
+            let copies: Vec<_> = d.groups().iter().map(|g| g.copies().len()).collect();
+            assert_eq!((copies, d.skipped.len()), (vec![2], 0), "{d:?}");
+        };
+        let r = s.clean_duplicates(&[r"sub\b.bin"], method, check, || {});
+        assert_eq!(outcomes(&r), [&Outcome::Removed], "{r:?}");
+        assert!(a.exists() && !b.exists() && c.exists());
+
+        fs::copy(&a, &b).unwrap();
+        let r = s.clean_duplicates(&[r"sub\b.bin"], method, check, || fs::write(&a, b"changed").unwrap());
+        assert_eq!(outcomes(&r), [&Outcome::Skipped(Problem::LastCopy)], "{r:?}");
+        assert!(b.exists());
+    }
+}
+
+#[test]
+fn the_copy_that_stays_cannot_be_touched() {
+    let s = Sandbox::new();
+    let file = s.file("x.bin");
+    let open = Windows.open_content(&wide(&file), Guard::Unchanged).unwrap();
+    assert!(fs::write(&file, b"y").is_err());
+    assert!(fs::remove_file(&file).is_err());
+    assert!(Windows.hold(&wide(&file), Purpose::Delete).is_err());
+    assert_eq!(open.facts().unwrap().logical, 10_000);
+    drop(open);
+    // Somebody is writing to it.
+    let _writer = fs::OpenOptions::new().write(true).share_mode(7).open(&file).unwrap();
+    assert!(Windows.open_content(&wide(&file), Guard::Unchanged).is_err());
+    assert!(Windows.open_content(&wide(&file), Guard::None).is_ok());
+}
+
+#[test]
+fn cleans_a_temporary_folder() {
+    let s = Sandbox::new();
+    let temp = s.0.join("data").join("Temp");
+    let (old, used, deep) = (s.file(r"Temp\old.tmp"), s.file(r"Temp\used.tmp"), s.file(r"Temp\dir\deep\x.tmp"));
+    let outside = s.file("outside.txt");
+    // All folders of this computer are replaced, so nothing real can be found.
+    let folders = Folders { local: Some(wide(&s.0.join("data"))), ..Default::default() };
+    let places = Places { folders, ..dsm_windows::places() };
+    let tools = Tools { platform: &Windows, remover: &Windows, contents: &Windows, places: &places };
+    let cancel = CancelToken::default();
+    let unix = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() as i64;
+    let now = (unix + 11_644_473_600) * 10_000_000;
+    let m = look(Known::UserTemp, &tools, now, &cancel).unwrap();
+    assert_eq!((m.files, m.recent), (0, 3), "new files stay");
+
+    let later = now + 2 * TICKS_PER_DAY;
+    let m = look(Known::UserTemp, &tools, later, &cancel).unwrap();
+    assert_eq!((m.files, m.recent, m.unread), (3, 0, 0));
+    for p in m.paths() {
+        assert!(p.is_within(&wide(&temp)), "{p}");
+    }
+    let _open = fs::OpenOptions::new().write(true).share_mode(7).open(&used).unwrap();
+    let mut log = ActionLog::open(&s.0.join("log").join("actions.jsonl")).unwrap();
+    let seen = m.figures();
+    let r = clean(m.approve(seen).unwrap(), &tools, &mut log, later, &CleanupProgress::default(), &cancel);
+    assert_eq!((r.files, r.stayed.len()), (2, 1), "{r:?}");
+    assert_eq!(r.stayed[0].1.to_string(), "in use by another program");
+    assert!(!old.exists() && used.exists() && !deep.exists() && !temp.join("dir").exists());
+    assert!(outside.exists() && temp.exists());
 }

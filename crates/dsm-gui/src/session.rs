@@ -1,6 +1,7 @@
 //! One scan and everything the views share: selection, zoom, filters and results.
 
 use crate::cleaning::{Cleaning, Stage};
+use crate::reclaim::{Reclaim, now};
 use crate::text;
 use crate::worker::*;
 use dsm_core::cleanup::{CleanupReport, Outcome};
@@ -16,7 +17,7 @@ use eframe::egui::Context;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, PoisonError, RwLockReadGuard, TryLockError};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// Prepared texts of one item, kept so that a row can be drawn while the tree is busy.
 #[derive(Clone, Debug, Default)]
@@ -88,6 +89,7 @@ pub struct Session {
     pub balance: Vec<DriveBalance>,
     pub skipped: Vec<String>,
     pub cleaning: Cleaning,
+    pub reclaim: Reclaim,
     /// Folders to read again after a cleanup removed only a part.
     to_rescan: Vec<NodeId>,
     /// The figures of the drive are older than the last cleanup and would not add up.
@@ -145,6 +147,7 @@ impl Session {
             balance: Vec::new(),
             skipped: Vec::new(),
             cleaning: Cleaning::default(),
+            reclaim: Reclaim::default(),
             to_rescan: Vec::new(),
             drive_outdated: false,
             totals: Totals::default(),
@@ -159,6 +162,7 @@ impl Session {
     pub fn is_settled(&self) -> bool {
         self.job.is_none()
             && self.to_rescan.is_empty()
+            && self.reclaim.is_settled()
             && !matches!(self.cleaning.stage, Stage::Reviewing(_) | Stage::Running { .. })
             && self.layout.as_ref().is_some_and(|l| l.number == self.layout_wanted)
             && self.figures.as_ref().is_some_and(|f| f.number == self.figures_wanted)
@@ -316,8 +320,7 @@ impl Session {
     /// `choice` is a position in `text::AGES`.
     pub fn set_age(&mut self, choice: Option<usize>) {
         self.age = choice;
-        let unix = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-        let now = (unix + 11_644_473_600) * 10_000_000;
+        let now = now();
         let mut f = self.filter.clone();
         (f.before, f.after) = match choice.and_then(|i| text::AGES.get(i)) {
             Some((_, days)) if *days < 0 => (None, Some(now + days * TICKS_PER_DAY)),
@@ -427,6 +430,7 @@ impl Session {
         self.scope = up(self.scope);
         self.selected = self.selected.map(up).filter(|n| *n != NodeId::TOP);
         let dropped = self.cleaning.list.drop_outdated(&t);
+        self.reclaim.drop_outdated(&t);
         drop(t);
         if dropped > 0 {
             self.cleaning.changed();
@@ -442,6 +446,18 @@ impl Session {
         self.cleaning.stage = Stage::Done(report);
         self.drive_outdated = true;
         self.after_change();
+    }
+
+    /// Reads folders again after a known place was cleaned.
+    pub fn changed_outside(&mut self, folders: &[WinPath]) {
+        let t = self.tree.read().unwrap_or_else(PoisonError::into_inner);
+        self.to_rescan.extend(folders.iter().filter_map(|f| dsm_core::finds::find(&t, f)));
+        self.drive_outdated = true;
+    }
+
+    /// True if a folder around the item is in the cleanup list.
+    pub fn is_listed_with_folder(&self, n: NodeId) -> bool {
+        self.with_tree(|t| self.cleaning.list.covering(t, n).is_some_and(|c| c != n)).unwrap_or(false)
     }
 
     /// The next folder to read again, once nothing else is running.

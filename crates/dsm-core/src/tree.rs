@@ -144,6 +144,7 @@ impl Tree {
             allocated: 0,
             modified: 0,
             file_id: 0,
+            touched: 0,
         };
         t.push_node(NONE, b"", &top, flag::DIR)?;
         let first = t.parent.len() as u32;
@@ -427,6 +428,7 @@ impl Tree {
                     allocated: new.allocated[i],
                     modified: new.modified[i],
                     file_id: new.id_of(i),
+                    touched: 0,
                 };
                 let flags = new.flags[i] & !(flag::HARD_LINK | flag::COUNTED_ELSEWHERE);
                 let id = NodeId(self.push_node(to.0, new.name_bytes(c), &e, flags)?);

@@ -2,9 +2,11 @@
 
 pub mod bars;
 pub mod bin;
+pub mod choose;
 pub mod cleanup;
 pub mod largest;
 pub mod map;
+pub mod reclaim;
 pub mod start;
 pub mod tree;
 pub mod types;
@@ -85,6 +87,13 @@ pub struct ListState {
     height: f32,
     /// Gives the keyboard to the list when it is drawn next.
     pub take_focus: bool,
+}
+
+impl ListState {
+    /// A list that starts at the top and gets the keyboard.
+    pub fn with_focus() -> Self {
+        Self { take_focus: true, ..Default::default() }
+    }
 }
 
 /// Draws only the visible rows. The list is one stop for the Tab key; `row` gets the position,

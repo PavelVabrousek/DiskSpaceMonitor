@@ -6,6 +6,7 @@
 
 mod app;
 mod cleaning;
+mod reclaim;
 mod session;
 mod style;
 mod text;
@@ -23,6 +24,7 @@ pub fn windows_system() -> System {
         disk: os.clone(),
         shell: os.clone(),
         remover: os.clone(),
+        contents: os.clone(),
         bin: os,
         places: std::sync::Arc::new(dsm_windows::places()),
         log: dsm_windows::log_path(),

@@ -2,7 +2,7 @@
 
 A local Windows app, written in Rust, that shows which folders and file types use the space on a disk and helps to reclaim it safely. It makes no network requests.
 
-**Status:** milestone 3 of 7. The window shows what uses the space, and a cleanup list moves items to the Recycle Bin or deletes them after a review. Finding duplicates and backing up come later.
+**Status:** milestone 4 of 7. The window shows what uses the space, finds duplicates and other things that can go, and removes what you choose after a review. Backing up to another drive comes later.
 
 ## Use the window
 
@@ -24,11 +24,21 @@ Nothing is removed until you collect items, review them and confirm.
 
 What the app guarantees:
 
-- The Windows folder, program folders, drive roots, user profile folders and system files are never removed. No setting changes that. The check uses the true location, after links and short names are resolved.
+- The Windows folder, program folders, drive roots, user profile folders and system files are never removed, except for the known places below. No setting changes that. The check uses the true location, after links and short names are resolved.
 - Right before each item is touched, its size, time and ID are compared with the scan once more. A folder is skipped if anything in it is new, missing or different.
 - Junctions and symbolic links are never followed. Folders with online-only files are not removed, because that would also remove the online copy.
 - An item that Windows cannot recycle stays where it is.
 - Every step is written to `%LOCALAPPDATA%\DiskSpaceMonitor\actions.jsonl` before and after it happens.
+
+## Free up space
+
+The page "Free up space" shows cards with a risk label. Nothing is selected in advance.
+
+- **Duplicates** are files or folders whose complete contents were read and are the same. Same names, sizes or dates are never enough. The data of programs and folders of development tools, such as `.git`, are left out unless you include them. Choose copies yourself, or keep the newest, the oldest or those in one folder. Copies in a folder you protect are never selected.
+- **One copy always stays.** The app refuses to select the last one. While a duplicate is removed, the copy that stays is checked again and held open, so nothing can change or delete it.
+- **Known places** are temporary files, thumbnails, crash dumps, browser caches and the caches of npm, pip, Cargo and NuGet. These files are deleted permanently, after a confirmation. Files that are in use or changed in the last 24 hours stay, and a browser must be closed first. These places are the only exception inside the Windows folder: `Temp` and crash dumps.
+- **Also shown:** large files you have not changed for a long time, old installers and archives in Downloads, and empty folders.
+- For old Windows updates, the app opens the Windows settings, because only Windows can remove them safely.
 
 ## Use the command line
 

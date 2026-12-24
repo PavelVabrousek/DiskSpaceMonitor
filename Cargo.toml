@@ -23,3 +23,7 @@ panic = "deny"
 [profile.release]
 lto = "thin"
 strip = true
+
+# Comparing files in tests would take minutes without this.
+[profile.dev.package.blake3]
+opt-level = 3

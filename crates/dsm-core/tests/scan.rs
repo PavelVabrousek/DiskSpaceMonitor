@@ -77,6 +77,7 @@ impl DirectoryReader for FakeDisk {
                     allocated: if i.no_space { 0 } else { allocated(size) },
                     modified: 1,
                     file_id: i.id,
+                    touched: 0,
                 });
             }
         }
