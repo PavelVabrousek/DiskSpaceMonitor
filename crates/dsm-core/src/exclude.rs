@@ -28,6 +28,11 @@ impl Exclusions {
         Ok(Self { names: names.build()?, paths: paths.build()? })
     }
 
+    /// A pattern that matches only this path, even if its name contains `[` or `{`.
+    pub fn exactly(path: &WinPath) -> String {
+        globset::escape(&path.to_string())
+    }
+
     pub fn is_excluded(&self, folder: &WinPath, name: &[u8]) -> bool {
         (!self.names.is_empty() && self.names.is_match(crate::path::display_name(name)))
             || (!self.paths.is_empty() && self.paths.is_match(folder.join(name).to_string().replace('\\', "/")))
@@ -47,5 +52,12 @@ mod tests {
         assert!(!hit(r"D:\", "games"));
         assert!(hit(r"D:\a\b\c", "tmp"));
         assert!(!hit(r"D:\b", "tmp"));
+    }
+
+    #[test]
+    fn exact_path_with_special_letters() {
+        let e = Exclusions::new(&[Exclusions::exactly(&r"C:\a{b}\Film [2020]!".into())]).unwrap();
+        assert!(e.is_excluded(&r"C:\a{b}".into(), b"film [2020]!"));
+        assert!(!e.is_excluded(&r"C:\a{b}".into(), b"film 2!"));
     }
 }

@@ -1,5 +1,11 @@
+# Only what ends up in the Windows program counts.
+[graph]
+targets = ["x86_64-pc-windows-msvc"]
+
 [licenses]
-allow = ["MIT", "Apache-2.0", "Unlicense", "BSD-3-Clause", "CC0-1.0", "Unicode-3.0", "Zlib"]
+allow = ["MIT", "Apache-2.0", "Unlicense", "BSD-3-Clause", "CC0-1.0", "Unicode-3.0", "Zlib", "ISC", "BSL-1.0"]
+# The built-in fonts, used where Segoe UI is missing.
+exceptions = [{ crate = "epaint_default_fonts", allow = ["OFL-1.1", "Ubuntu-font-1.0"] }]
 unused-allowed-license = "allow"
 # Our own crates are not published and have no license yet.
 private = { ignore = true }

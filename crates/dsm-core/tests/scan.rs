@@ -383,3 +383,90 @@ fn many_threads_give_the_same_totals() {
     };
     assert_eq!(run(1), run(16));
 }
+
+#[test]
+fn excluding_an_item_afterwards_corrects_everything_above() {
+    let d = FakeDisk::new();
+    d.dir(r"C:\a").dir(r"C:\a\b").file(r"C:\a\b\x", 100, 1).file(r"C:\a\b\link", 50, 9).file(r"C:\c", 5, 2);
+    d.dir(r"C:\z").file(r"C:\z\link", 50, 9);
+    let r = scan(d);
+    let mut t = r.tree.write().unwrap();
+    assert_eq!(t.totals(NodeId::TOP).logical, 155);
+    let b = find(&t, r"C:\a\b");
+    t.exclude(b);
+    check_totals(&t);
+    assert_eq!(t.totals(NodeId::TOP).logical, 55, "the other name now carries the linked file");
+    t.exclude(b);
+    let c = find(&t, r"C:\c");
+    t.exclude(c);
+    check_totals(&t);
+    assert_eq!(t.totals(NodeId::TOP).logical, 50);
+}
+
+#[test]
+fn walking_in_batches_visits_everything_once() {
+    let d = FakeDisk::new();
+    for i in 0..30 {
+        d.dir(&format!(r"C:\{i}")).file(&format!(r"C:\{i}\f"), 1, 0).file(&format!(r"C:\{i}\g"), 1, 0);
+    }
+    let r = scan(d);
+    let t = r.tree.read().unwrap();
+    let mut seen = Vec::new();
+    let mut w = t.walk(NodeId::TOP);
+    while w.next_batch(&t, 7, |n| seen.push(n)) {}
+    seen.sort();
+    let mut all: Vec<_> = t.descendants(NodeId::TOP).collect();
+    all.sort();
+    assert_eq!(seen, all);
+}
+
+#[test]
+fn filters_combine() {
+    use dsm_core::filter::*;
+    let d = FakeDisk::new();
+    d.file(r"C:\Report 1.PDF", 5000, 1)
+        .file(r"C:\report 2.txt", 50, 2)
+        .file(r"C:\film.mp4", 9000, 3)
+        .dir(r"C:\reports");
+    let r = scan(d);
+    let t = r.tree.read().unwrap();
+    let hits = |f: Filter| {
+        let m = f.compile();
+        let mut v: Vec<_> =
+            t.descendants(NodeId::TOP).filter(|n| m.matches(&t, *n, SizeMode::Logical)).map(|n| t.name(n)).collect();
+        v.sort();
+        v
+    };
+    assert_eq!(hits(Filter::default()).len(), 3);
+    assert_eq!(hits(Filter { name: "REPORT".into(), ..Default::default() }), ["Report 1.PDF", "report 2.txt"]);
+    assert_eq!(hits(Filter { name: "report*.txt".into(), ..Default::default() }), ["report 2.txt"]);
+    assert_eq!(hits(Filter { name: "report".into(), min_size: Some(100), ..Default::default() }), ["Report 1.PDF"]);
+    let video = Some(TypeFilter::Category(stats::Category::Video));
+    assert_eq!(hits(Filter { kind: video.clone(), ..Default::default() }), ["film.mp4"]);
+    assert!(hits(Filter { kind: video, max_size: Some(100), ..Default::default() }).is_empty());
+    assert_eq!(hits(Filter { before: Some(2), ..Default::default() }).len(), 3);
+    assert!(hits(Filter { after: Some(2), ..Default::default() }).is_empty());
+    assert!(hits(Filter { name: "[*".into(), ..Default::default() }).is_empty());
+}
+
+#[test]
+fn treemap_shows_all_the_space() {
+    use dsm_core::treemap::*;
+    let d = FakeDisk::new();
+    d.dir(r"C:\a").file(r"C:\a\big", 600_000, 1).file(r"C:\a\mid", 200_000, 2).file(r"C:\b", 200_000, 3);
+    for i in 0..200 {
+        d.file(&format!(r"C:\a\tiny{i}"), 1, 0);
+    }
+    let r = scan(d);
+    let t = r.tree.read().unwrap();
+    let root = t.roots().next().unwrap().0;
+    let cells = layout(&t, root, SizeMode::Logical, 500.0, 400.0);
+    let area = |c: &Cell| c.block.w * c.block.h;
+    let b = cells.iter().find(|c| t.name(c.node) == "b").unwrap();
+    assert!((area(b) - 500.0 * 400.0 * 0.2).abs() < 50.0);
+    assert!(cells.iter().any(|c| matches!(c.kind, CellKind::Rest { items: 200, size: 200 })));
+    let a = cells.iter().position(|c| t.name(c.node) == "a").unwrap();
+    let big = cells.iter().position(|c| t.name(c.node) == "big").unwrap();
+    assert!(a < big, "a folder comes before its contents");
+    assert!(layout(&t, root, SizeMode::Logical, 0.0, 0.0).is_empty());
+}

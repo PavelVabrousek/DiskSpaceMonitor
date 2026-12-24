@@ -1,0 +1,491 @@
+//! One scan and everything the views share: selection, zoom, filters and results.
+
+use crate::text;
+use crate::worker::*;
+use dsm_core::exclude::Exclusions;
+use dsm_core::export::{format_size, format_time};
+use dsm_core::filter::{Filter, TICKS_PER_DAY};
+use dsm_core::path::WinPath;
+use dsm_core::platform::ScanPlatform;
+use dsm_core::scan::{CancelToken, Phase, Progress, Scan, ScanError, ScanOptions, ScanSummary, rescan};
+use dsm_core::stats::{Category, DriveBalance, drive_balance};
+use dsm_core::tree::{NodeId, SizeMode, Totals, Tree, flag};
+use eframe::egui::Context;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, PoisonError, RwLockReadGuard, TryLockError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Prepared texts of one item, kept so that a row can be drawn while the tree is busy.
+#[derive(Clone, Debug, Default)]
+pub struct Item {
+    pub name: String,
+    pub folder: String,
+    pub path: String,
+    pub size: u64,
+    pub size_text: String,
+    /// Share of the parent folder, 0 to 1.
+    pub share: f32,
+    pub files: String,
+    pub changed: String,
+    pub note: &'static str,
+    pub is_dir: bool,
+    pub can_enter: bool,
+    /// One of the drives or folders the scan started from.
+    pub is_root: bool,
+    pub category: Option<Category>,
+}
+
+/// Which rows to bring into view after the selection changed somewhere else.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reveal {
+    pub tree: bool,
+    pub list: bool,
+}
+
+enum Job {
+    Scan(Scan),
+    Rescan(JoinHandle<Result<ScanSummary, ScanError>>),
+}
+
+pub struct Session {
+    pub tree: SharedTree,
+    pub progress: Arc<Progress>,
+    cancel: CancelToken,
+    job: Option<Job>,
+    pub summary: Option<ScanSummary>,
+    pub error: Option<String>,
+    pub folders: Vec<WinPath>,
+
+    pub mode: SizeMode,
+    pub filter: Filter,
+    pub age: Option<usize>,
+    pub zoom: NodeId,
+    pub selected: Option<NodeId>,
+    expanded: Arc<HashSet<NodeId>>,
+    pub reveal: Reveal,
+
+    layout_worker: Worker<LayoutRequest, LayoutAnswer>,
+    figures_worker: Worker<FiguresRequest, FiguresAnswer>,
+    pub layout: Option<LayoutAnswer>,
+    pub figures: Option<FiguresAnswer>,
+    pub map_size: (f32, f32),
+    /// Counts changes that need a new layout or new figures.
+    layout_wanted: u64,
+    layout_asked: u64,
+    figures_wanted: u64,
+    figures_asked: u64,
+    next_refresh: Instant,
+
+    /// The folder that file types and largest files describe.
+    pub scope: NodeId,
+    items: HashMap<NodeId, Arc<Item>>,
+    /// Texts from before the last change, shown until the new ones can be read.
+    old_items: HashMap<NodeId, Arc<Item>>,
+    pub crumbs: Vec<(NodeId, String)>,
+    pub balance: Vec<DriveBalance>,
+    pub skipped: Vec<String>,
+    pub totals: Totals,
+}
+
+impl Session {
+    pub fn start(
+        platform: Arc<dyn ScanPlatform>,
+        ctx: &Context,
+        folders: Vec<WinPath>,
+        exclusions: &[String],
+        mode: SizeMode,
+    ) -> Result<Self, String> {
+        let exclusions = Exclusions::new(exclusions).map_err(|e| e.to_string())?;
+        let cancel = CancelToken::default();
+        let options = ScanOptions { threads: None, exclusions };
+        let scan = Scan::start(platform, &folders, options, cancel.clone()).map_err(|e| e.to_string())?;
+        let tree = scan.tree.clone();
+        let (zoom, roots) = {
+            let t = tree.read().unwrap_or_else(PoisonError::into_inner);
+            let roots: Vec<NodeId> = t.roots().map(|r| r.0).collect();
+            (if let [one] = roots[..] { one } else { NodeId::TOP }, roots)
+        };
+        Ok(Self {
+            progress: scan.progress.clone(),
+            tree,
+            cancel,
+            job: Some(Job::Scan(scan)),
+            summary: None,
+            error: None,
+            folders,
+            mode,
+            filter: Filter::default(),
+            age: None,
+            zoom,
+            selected: (zoom != NodeId::TOP).then_some(zoom),
+            expanded: Arc::new(roots.into_iter().collect()),
+            reveal: Reveal::default(),
+            layout_worker: Worker::start("layout", ctx.clone(), layout),
+            figures_worker: Worker::start("figures", ctx.clone(), figures),
+            layout: None,
+            figures: None,
+            map_size: (0.0, 0.0),
+            layout_wanted: 1,
+            layout_asked: 0,
+            figures_wanted: 1,
+            figures_asked: 0,
+            next_refresh: Instant::now(),
+            scope: zoom,
+            items: HashMap::new(),
+            old_items: HashMap::new(),
+            crumbs: Vec::new(),
+            balance: Vec::new(),
+            skipped: Vec::new(),
+            totals: Totals::default(),
+        })
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.job.is_some()
+    }
+
+    /// True if nothing is running and all views show the current state.
+    pub fn is_settled(&self) -> bool {
+        self.job.is_none()
+            && self.layout.as_ref().is_some_and(|l| l.number == self.layout_wanted)
+            && self.figures.as_ref().is_some_and(|f| f.number == self.figures_wanted)
+    }
+
+    pub fn stop(&self) {
+        self.cancel.cancel();
+    }
+
+    pub fn rescan(&mut self, platform: Arc<dyn ScanPlatform>, folder: NodeId, exclusions: &[String]) {
+        if self.job.is_some() {
+            return;
+        }
+        let exclusions = match Exclusions::new(exclusions) {
+            Ok(e) => e,
+            Err(e) => {
+                self.error = Some(e.to_string());
+                return;
+            }
+        };
+        self.cancel = CancelToken::default();
+        self.progress = Arc::new(Progress::default());
+        let (tree, progress, cancel) = (self.tree.clone(), self.progress.clone(), self.cancel.clone());
+        let options = ScanOptions { threads: None, exclusions };
+        let run = move || rescan(&*platform, &tree, folder, &options, &progress, &cancel);
+        match std::thread::Builder::new().name("rescan".into()).spawn(run) {
+            Ok(h) => self.job = Some(Job::Rescan(h)),
+            Err(e) => self.error = Some(e.to_string()),
+        }
+    }
+
+    pub fn exclude(&mut self, n: NodeId) {
+        // Changing the tree is safe only while no scan works on it.
+        if self.job.is_some() {
+            return;
+        }
+        let parent = self.read().parent(n);
+        self.tree.write().unwrap_or_else(PoisonError::into_inner).exclude(n);
+        self.after_change();
+        if let Some(p) = parent {
+            self.select(p);
+        }
+    }
+
+    /// Reads the tree without waiting. `None` while a scan is changing it.
+    pub fn with_tree<R>(&self, f: impl FnOnce(&Tree) -> R) -> Option<R> {
+        match self.tree.try_read() {
+            Ok(t) => Some(f(&t)),
+            Err(TryLockError::Poisoned(p)) => Some(f(&p.into_inner())),
+            Err(TryLockError::WouldBlock) => None,
+        }
+    }
+
+    /// Used for clicks only. A running scan holds the tree for a few milliseconds at most.
+    fn read(&self) -> RwLockReadGuard<'_, Tree> {
+        self.tree.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    // ---- changes by the user -------------------------------------------------------
+
+    pub fn select(&mut self, n: NodeId) {
+        if self.selected == Some(n) {
+            return;
+        }
+        self.selected = Some(n);
+        self.reveal = Reveal { tree: true, list: true };
+        // Open the folders above, so the item is visible in the tree.
+        let (is_dir, above) = {
+            let t = self.read();
+            let mut v = Vec::new();
+            let mut at = t.parent(n);
+            while let Some(p) = at {
+                v.push(p);
+                at = t.parent(p);
+            }
+            (t.has(n, flag::DIR), v)
+        };
+        if above.iter().any(|p| *p != NodeId::TOP && !self.expanded.contains(p)) {
+            Arc::make_mut(&mut self.expanded).extend(&above);
+            self.layout_wanted += 1;
+        }
+        // A file inside the described folder keeps the lists as they are, so clicking through
+        // the largest files does not change the list under the mouse.
+        if is_dir {
+            self.set_scope(n);
+        } else if !above.contains(&self.scope) {
+            self.set_scope(above.first().copied().unwrap_or(NodeId::TOP));
+        }
+    }
+
+    fn set_scope(&mut self, n: NodeId) {
+        if self.scope != n {
+            self.scope = n;
+            self.figures_wanted += 1;
+        }
+    }
+
+    pub fn is_open(&self, n: NodeId) -> bool {
+        self.expanded.contains(&n)
+    }
+
+    pub fn set_open(&mut self, n: NodeId, open: bool) {
+        let set = Arc::make_mut(&mut self.expanded);
+        let changed = if open { set.insert(n) } else { set.remove(&n) };
+        self.layout_wanted += u64::from(changed);
+    }
+
+    pub fn zoom_to(&mut self, n: NodeId) {
+        let enter = n == NodeId::TOP || self.read().has(n, flag::DIR);
+        if self.zoom != n && enter {
+            self.zoom = n;
+            self.layout_wanted += 1;
+        }
+    }
+
+    /// The folder directly inside `from` on the way to `n`.
+    pub fn child_towards(&self, from: NodeId, n: NodeId) -> Option<NodeId> {
+        let t = self.read();
+        let mut at = n;
+        loop {
+            let p = t.parent(at)?;
+            if p == from {
+                return t.has(at, flag::DIR).then_some(at);
+            }
+            at = p;
+        }
+    }
+
+    pub fn zoom_out(&mut self) {
+        let up = {
+            let t = self.read();
+            t.parent(self.zoom).filter(|p| *p != NodeId::TOP || t.roots().count() > 1)
+        };
+        if let Some(p) = up {
+            self.zoom_to(p);
+        }
+    }
+
+    pub fn set_mode(&mut self, mode: SizeMode) {
+        if self.mode != mode {
+            self.mode = mode;
+            self.after_change();
+        }
+    }
+
+    pub fn set_filter(&mut self, filter: Filter) {
+        if self.filter != filter {
+            self.filter = filter;
+            self.layout_wanted += 1;
+            self.figures_wanted += 1;
+        }
+    }
+
+    /// `choice` is a position in `text::AGES`.
+    pub fn set_age(&mut self, choice: Option<usize>) {
+        self.age = choice;
+        let unix = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        let now = (unix + 11_644_473_600) * 10_000_000;
+        let mut f = self.filter.clone();
+        (f.before, f.after) = match choice.and_then(|i| text::AGES.get(i)) {
+            Some((_, days)) if *days < 0 => (None, Some(now + days * TICKS_PER_DAY)),
+            Some((_, days)) => (Some(now - days * TICKS_PER_DAY), None),
+            None => (None, None),
+        };
+        self.set_filter(f);
+    }
+
+    fn after_change(&mut self) {
+        self.old_items = std::mem::take(&mut self.items);
+        self.layout_wanted += 1;
+        self.figures_wanted += 1;
+        self.read_summary();
+    }
+
+    // ---- every frame ---------------------------------------------------------------
+
+    /// Collects finished work and asks for new work. Never waits.
+    pub fn update(&mut self, ctx: &Context) {
+        if let Some(a) = self.layout_worker.answer() {
+            self.layout = Some(a);
+        }
+        if let Some(a) = self.figures_worker.answer() {
+            self.figures = Some(a);
+        }
+        let finished = match &self.job {
+            Some(Job::Scan(s)) => s.is_finished(),
+            Some(Job::Rescan(h)) => h.is_finished(),
+            None => false,
+        };
+        if finished {
+            let first = matches!(self.job, Some(Job::Scan(_)));
+            let result = match self.job.take() {
+                Some(Job::Scan(s)) => s.wait(),
+                Some(Job::Rescan(h)) => {
+                    h.join().unwrap_or_else(|_| Err(ScanError::Internal("the rescan stopped unexpectedly".into())))
+                }
+                None => return,
+            };
+            match result {
+                // A stopped rescan leaves the earlier, complete result in place.
+                Ok(s) if first => self.summary = Some(s),
+                Ok(_) => {}
+                Err(e) => self.error = Some(e.to_string()),
+            }
+            // The rescanned folder may no longer contain what was selected.
+            let (gone, root) = {
+                let t = self.read();
+                let gone = |n: NodeId| t.has(n, flag::REMOVED);
+                ([gone(self.zoom), gone(self.scope), self.selected.is_some_and(gone)], t.roots().next().map(|r| r.0))
+            };
+            let root_or_top = root.unwrap_or(NodeId::TOP);
+            if gone[0] {
+                self.zoom = root_or_top;
+            }
+            if gone[1] {
+                self.scope = root_or_top;
+            }
+            if gone[2] {
+                self.selected = root;
+            }
+            self.after_change();
+        } else if self.is_busy() {
+            // Show the growing tree about once a second, less often if that is hard work.
+            let phase = self.progress.phase();
+            if Instant::now() >= self.next_refresh && phase == Phase::Reading {
+                self.after_change();
+                let effort = self.layout.as_ref().map_or(Duration::ZERO, |l| l.took)
+                    + self.figures.as_ref().map_or(Duration::ZERO, |f| f.took);
+                self.next_refresh = Instant::now() + Duration::from_millis(700).max(effort * 5);
+            }
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        if self.layout_asked != self.layout_wanted && self.map_size.0 > 0.0 {
+            self.layout_asked = self.layout_wanted;
+            self.layout_worker.ask(LayoutRequest {
+                tree: self.tree.clone(),
+                number: self.layout_wanted,
+                mode: self.mode,
+                expanded: self.expanded.clone(),
+                zoom: self.zoom,
+                size: self.map_size,
+                filter: self.filter.clone(),
+            });
+        }
+        if self.figures_asked != self.figures_wanted {
+            self.figures_asked = self.figures_wanted;
+            self.figures_worker.ask(FiguresRequest {
+                tree: self.tree.clone(),
+                number: self.figures_wanted,
+                mode: self.mode,
+                scope: self.scope,
+                filter: self.filter.clone(),
+            });
+        }
+        let crumbs = self.with_tree(|t| {
+            let mut v = Vec::new();
+            let mut at = Some(self.zoom);
+            while let Some(n) = at.filter(|n| *n != NodeId::TOP) {
+                v.push((n, t.name(n)));
+                at = t.parent(n);
+            }
+            v.reverse();
+            v
+        });
+        self.crumbs = crumbs.unwrap_or_else(|| std::mem::take(&mut self.crumbs));
+    }
+
+    pub fn set_map_size(&mut self, w: f32, h: f32) {
+        let new = (w.floor(), h.floor());
+        if new != self.map_size {
+            self.map_size = new;
+            self.layout_wanted += 1;
+        }
+    }
+
+    fn read_summary(&mut self) {
+        let done = self.summary.as_ref().is_some_and(|s| !s.cancelled) && !self.is_busy();
+        let read = self.with_tree(|t| {
+            let balance = if done { drive_balance(t) } else { Vec::new() };
+            (t.totals(NodeId::TOP), balance, t.skipped().iter().map(|(_, e)| e.path.clone()).collect::<Vec<_>>())
+        });
+        if let Some((totals, balance, skipped)) = read {
+            (self.totals, self.balance, self.skipped) = (totals, balance, skipped);
+        }
+    }
+
+    /// Texts of an item. Older texts are used while a scan keeps the tree busy.
+    pub fn item(&mut self, n: NodeId) -> Arc<Item> {
+        if let Some(i) = self.items.get(&n) {
+            return i.clone();
+        }
+        let Some(item) = self.with_tree(|t| Arc::new(describe(t, n, self.mode))) else {
+            return self.old_items.get(&n).cloned().unwrap_or_default();
+        };
+        // Long scrolling must not collect texts without end.
+        if self.items.len() > 20_000 {
+            self.items.clear();
+        }
+        self.items.insert(n, item.clone());
+        item
+    }
+
+    pub fn path(&self, n: NodeId) -> WinPath {
+        self.read().path(n)
+    }
+}
+
+fn describe(t: &Tree, n: NodeId, mode: SizeMode) -> Item {
+    let is_dir = t.has(n, flag::DIR);
+    let size = t.size(n, mode);
+    let parent = t.parent(n).unwrap_or(NodeId::TOP);
+    let whole = t.size(parent, mode);
+    let extra = t.has(n, flag::COUNTED_ELSEWHERE);
+    let note = [
+        (flag::LINK, text::LINK),
+        (flag::EXCLUDED, text::EXCLUDED),
+        (flag::UNREAD, text::UNREAD),
+        (flag::CLOUD_ONLY, text::CLOUD_ONLY),
+        (flag::COUNTED_ELSEWHERE, text::COUNTED_ELSEWHERE),
+    ]
+    .iter()
+    .find(|(f, _)| t.has(n, *f))
+    .map_or("", |x| x.1);
+    let modified = t.modified(n);
+    Item {
+        name: if n == NodeId::TOP { text::EVERYTHING.into() } else { t.name(n) },
+        folder: t.path(parent).to_string(),
+        path: t.path(n).to_string(),
+        size,
+        size_text: format_size(size),
+        share: if whole == 0 || extra { 0.0 } else { (size as f64 / whole as f64) as f32 },
+        files: if is_dir { text::thousands(t.totals(n).files) } else { String::new() },
+        changed: format_time(modified).get(..10).unwrap_or_default().to_owned(),
+        note,
+        is_dir,
+        is_root: parent == NodeId::TOP,
+        can_enter: is_dir
+            && !t.has(n, flag::LINK | flag::EXCLUDED | flag::CLOUD_ONLY)
+            && t.children(n).next().is_some(),
+        category: (!is_dir).then(|| Category::of_extension(t.extension_name(n))),
+    }
+}
