@@ -6,6 +6,7 @@ use crate::{style, text};
 use dsm_core::exclude::Exclusions;
 use dsm_core::path::WinPath;
 use dsm_core::platform::{ScanPlatform, Shell, SysError, VolumeInfo};
+use dsm_core::scan::Phase;
 use dsm_core::tree::{NodeId, SizeMode};
 use eframe::egui::{
     self, Align, Button, CentralPanel, Context, Event, Frame, Key, Layout, Margin, Modifiers, Panel, ScrollArea,
@@ -99,6 +100,11 @@ impl App {
     /// True if no work is running and everything shown is up to date.
     pub fn is_settled(&self) -> bool {
         self.session.as_ref().map_or(self.drives.is_some(), Session::is_settled)
+    }
+
+    /// What the scan is doing, or `None` on the start screen.
+    pub fn phase(&self) -> Option<Phase> {
+        self.session.as_ref().map(|s| s.progress.phase())
     }
 
     /// Runs `work` on another thread, because drives and other programs can be slow to answer.
