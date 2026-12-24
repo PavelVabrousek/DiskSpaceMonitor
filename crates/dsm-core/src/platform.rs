@@ -1,5 +1,6 @@
 //! What the core needs from the operating system.
 
+use crate::cleanup::Permit;
 use crate::path::WinPath;
 use serde::Serialize;
 use std::fmt;
@@ -45,7 +46,7 @@ impl fmt::Display for SysError {
 impl std::error::Error for SysError {}
 
 /// One item as the file system reported it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct RawEntry {
     /// Position of the WTF-8 name in [`Listing::names`].
     pub name: Range<u32>,
@@ -166,6 +167,62 @@ pub trait VolumeProvider: Send + Sync {
 /// Everything a scan needs. It offers no way to change a file.
 pub trait ScanPlatform: DirectoryReader + FileProbe + VolumeProvider {}
 impl<T: DirectoryReader + FileProbe + VolumeProvider> ScanPlatform for T {}
+
+/// What an open handle says about an item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ItemFacts {
+    /// The true location, after links and short names in the path were resolved.
+    pub real_path: WinPath,
+    pub attributes: u32,
+    pub reparse_tag: u32,
+    pub logical: u64,
+    pub modified: i64,
+    pub file_id: u128,
+    pub links: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Purpose {
+    /// Only facts are needed. Never blocks other programs.
+    Look,
+    /// Other programs cannot write to the file while the item is held.
+    Recycle,
+    /// As above, and `delete` removes exactly the item that was opened.
+    Delete,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecycleError {
+    /// Windows would delete the item permanently instead. Nothing was done.
+    WouldDelete,
+    System(SysError),
+}
+
+/// An item that stays open until this is dropped. A link is opened itself, never its target.
+pub trait HeldItem {
+    fn facts(&self) -> &ItemFacts;
+    fn recycle(&self, permit: &Permit) -> Result<(), RecycleError>;
+    /// Fails for a folder that is not empty.
+    fn delete(&self, permit: &Permit) -> Result<(), SysError>;
+}
+
+/// The only way to remove something. Every removing call needs a [`Permit`], which only the
+/// cleanup code of this crate can create, after all checks.
+pub trait Remover: Send + Sync {
+    fn hold(&self, path: &WinPath, purpose: Purpose) -> Result<Box<dyn HeldItem + '_>, SysError>;
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BinInfo {
+    pub size: u64,
+    pub items: u64,
+}
+
+/// The Recycle Bin of one drive, given as a root such as `C:\`.
+pub trait RecycleBin: Send + Sync {
+    fn info(&self, root: &str) -> Result<BinInfo, SysError>;
+    fn empty(&self, root: &str, permit: &Permit) -> Result<(), SysError>;
+}
 
 /// Actions the user starts from a menu. They open other programs; none changes a file.
 pub trait Shell: Send + Sync {

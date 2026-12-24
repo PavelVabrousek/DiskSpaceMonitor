@@ -354,24 +354,41 @@ impl Tree {
     /// Stops counting an item and forgets everything inside it. Its space is then part of
     /// what the scan cannot account for.
     pub fn exclude(&mut self, n: NodeId) {
-        if n.index() >= self.len() || self.parent(n).is_none_or(|p| p == NodeId::TOP) || self.has(n, flag::REMOVED) {
-            return;
+        self.take_out(&[n], flag::EXCLUDED);
+    }
+
+    /// Takes items out of the tree after they were removed from the disk.
+    pub fn remove(&mut self, nodes: &[NodeId]) {
+        self.take_out(nodes, flag::REMOVED);
+    }
+
+    fn take_out(&mut self, nodes: &[NodeId], mark: u16) {
+        let mut linked = false;
+        for &n in nodes {
+            let gone = n.index() >= self.len() || self.has(n, flag::REMOVED);
+            if gone || self.parent(n).is_none_or(|p| p == NodeId::TOP) {
+                continue;
+            }
+            let inside = self.totals(n);
+            linked |= self.has(n, flag::HARD_LINK);
+            for c in self.descendants(n).collect::<Vec<_>>() {
+                linked |= self.has(c, flag::HARD_LINK);
+                self.set_flag(c, flag::REMOVED);
+            }
+            self.change_totals(n, |t| t.sub(&inside));
+            if let Some(f) = self.folder_mut(n) {
+                f.count = 0;
+            }
+            self.update_node(n, |t| t.set_flag(n, mark));
         }
-        let inside = self.totals(n);
-        for c in self.descendants(n).collect::<Vec<_>>() {
-            self.set_flag(c, flag::REMOVED);
-        }
-        self.change_totals(n, |t| t.sub(&inside));
-        if let Some(f) = self.folder_mut(n) {
-            f.count = 0;
-        }
-        self.update_node(n, |t| t.set_flag(n, flag::EXCLUDED));
         let mut skipped = std::mem::take(&mut self.skipped);
-        skipped.retain(|(s, _)| *s != n && !self.has(*s, flag::REMOVED));
+        skipped.retain(|(s, _)| !self.has(*s, flag::REMOVED | flag::EXCLUDED));
         self.skipped = skipped;
-        // Another name of an excluded hard link may have to carry its size now.
-        let groups = self.find_links();
-        self.apply_links(&groups);
+        if linked {
+            // Another name of a hard link may have to carry its size now.
+            let groups = self.find_links();
+            self.apply_links(&groups);
+        }
     }
 
     /// Threads finish in a different order every time; reports should not.
@@ -470,6 +487,30 @@ impl Tree {
     fn id_of(&self, i: usize) -> u128 {
         let high = if self.wide_ids.is_empty() { 0 } else { self.wide_ids.get(&(i as u32)).copied().unwrap_or(0) };
         u128::from(high) << 64 | u128::from(self.file_id[i])
+    }
+
+    /// The drive or folder the scan started from that contains `n`.
+    pub fn root_of(&self, n: NodeId) -> Option<&RootInfo> {
+        let mut at = n;
+        while let Some(p) = self.parent(at).filter(|p| *p != NodeId::TOP) {
+            at = p;
+        }
+        self.roots().find(|(r, _)| *r == at).map(|r| r.1)
+    }
+
+    /// 0 if the file system does not provide IDs that stay the same.
+    pub fn file_id(&self, n: NodeId) -> u128 {
+        let stable = self.root_of(n).is_some_and(|r| r.volume.has_stable_ids());
+        if stable { self.id_of(n.index()) } else { 0 }
+    }
+
+    /// Logical size of a file, even if another name counts its space.
+    pub(crate) fn own_size(&self, n: NodeId) -> u64 {
+        self.logical[n.index()]
+    }
+
+    pub(crate) fn own_allocated(&self, n: NodeId) -> u64 {
+        self.allocated[n.index()]
     }
 
     /// Number of slots, including the invisible top node and replaced items.

@@ -4,11 +4,14 @@
 //! traits in [`platform`], so failures can be simulated in tests.
 #![forbid(unsafe_code)]
 
+pub mod cleanup;
 pub mod exclude;
 pub mod export;
 pub mod filter;
+pub mod log;
 pub mod path;
 pub mod platform;
+pub mod protect;
 pub mod scan;
 pub mod stats;
 pub mod tree;
