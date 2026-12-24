@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = ["crates/dsm-core", "crates/dsm-windows", "crates/dsm-cli"]
+exclude = ["experiments"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[workspace.dependencies]
+dsm-core = { path = "crates/dsm-core" }
+dsm-windows = { path = "crates/dsm-windows" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+
+[profile.release]
+lto = "thin"
+strip = true
