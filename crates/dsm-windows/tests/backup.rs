@@ -1,6 +1,6 @@
 //! Backs up and restores real files, but only inside a new folder that each test creates.
 #![cfg(windows)]
-#![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
+#![allow(unsafe_code, clippy::unwrap_used, clippy::panic, clippy::expect_used)]
 
 use dsm_core::cleanup::backup::*;
 use dsm_core::cleanup::*;
@@ -331,5 +331,28 @@ fn probe_recycling() {
         }
         let r = s.back_up(&[&folder], s.new_target(), After::Recycle);
         println!("PROBE {case}: {:?}", r.results[0].outcome);
+    }
+}
+
+#[test]
+fn probe_flags() {
+    // Names from the Windows headers.
+    for (name, off) in [
+        ("all", 0u32), ("no nukewarning", 0x4000), ("no connected", 0x2000), ("no undo", 0x2000_0000),
+        ("no early", 0x0010_0000), ("no noerrorui", 0x400), ("no nuke, early", 0x0010_4000), ("no noconfirm", 0x10),
+        ("no recycleondelete", 0x0008_0000),
+    ] {
+        for ro in ["file in folder", "file", "file in subfolder"] {
+            let s = Sandbox::new();
+            let f = s.file(if ro == "file in subfolder" { r"old\deep\one.bin" } else { r"old\one.bin" }, 5000);
+            set_read_only(&f);
+            unsafe { std::env::set_var("DSM_OFF", off.to_string()) };
+            let what = if ro == "file" { f.clone() } else { s.0.join(r"data\old") };
+            let (tx, rx) = std::sync::mpsc::channel();
+            let w = wide(&what);
+            std::thread::spawn(move || tx.send(format!("{:?}", dsm_windows::probe_recycle(&w).map_err(|e| match e { RecycleError::System(e) => format!("{:x}", e.code), e => format!("{e:?}") }))));
+            let r = rx.recv_timeout(Duration::from_secs(5));
+            println!("PROBE {name} / {ro}: {r:?} exists={}", what.exists());
+        }
     }
 }

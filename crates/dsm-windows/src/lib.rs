@@ -115,3 +115,7 @@ impl Shell for Windows {
         shell::open(&WinPath::from("ms-settings:storagesense"))
     }
 }
+
+pub fn probe_recycle(p: &WinPath) -> Result<(), RecycleError> {
+    remove::recycle(p)
+}

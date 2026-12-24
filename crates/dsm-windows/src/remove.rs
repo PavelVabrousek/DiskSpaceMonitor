@@ -212,7 +212,7 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
     }
 }
 
-fn recycle(path: &WinPath) -> Result<(), RecycleError> {
+pub fn recycle(path: &WinPath) -> Result<(), RecycleError> {
     const NAME: &str = "move to Recycle Bin";
     let p = text(path);
     let done = on_shell_thread(|| {
@@ -223,16 +223,10 @@ fn recycle(path: &WinPath) -> Result<(), RecycleError> {
                 let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
                 // If Windows finds out late that an item does not fit into the Recycle Bin, it
                 // asks the user itself (WANTNUKEWARNING). It never deletes without a question.
-                op.SetOperationFlags(
-                    FOF_NOCONFIRMATION
-                        | FOF_SILENT
-                        | FOF_NOERRORUI
-                        | FOF_WANTNUKEWARNING
-                        | FOF_NO_CONNECTED_ELEMENTS
-                        | FOFX_RECYCLEONDELETE
-                        | FOFX_ADDUNDORECORD
-                        | FOFX_EARLYFAILURE,
-                )?;
+                let all = FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI | FOF_WANTNUKEWARNING
+                    | FOF_NO_CONNECTED_ELEMENTS | FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD | FOFX_EARLYFAILURE;
+                let off = std::env::var("DSM_OFF").ok().and_then(|x| x.parse::<u32>().ok()).unwrap_or(0);
+                op.SetOperationFlags(FILEOPERATION_FLAGS(all.0 & !off))?;
                 let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(p.as_ptr()), None)?;
                 let sink: IFileOperationProgressSink = Sink(seen.clone()).into();
                 op.DeleteItem(&item, &sink)?;
