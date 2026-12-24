@@ -277,7 +277,7 @@ fn a_real_fat_drive() {
         let r = back_up(approved, &tools, &Windows, &mut s.log(), &progress, &cancel, 1);
         assert!(matches!(&r.stopped, Some(Stop::Drive(e)) if e.code == 112), "{r:?}");
         assert_eq!((r.results.len(), r.not_finished), (1, 1));
-        assert!(!small.exists() && large.exists());
+        assert!(!small.exists() && large.exists(), "{r:?}");
         let names = files(&PathBuf::from(r.folder.as_ref().unwrap().to_string()));
         assert_eq!(names, ["manifest.jsonl", "small.txt"], "no incomplete file stays");
         assert!(matches!(prepare(&plan(&[&large]), target(), &tools), Err(Refusal::NoSpace { .. })));
