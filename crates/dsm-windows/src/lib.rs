@@ -1,19 +1,23 @@
 //! Windows implementation of the interfaces in `dsm_core::platform`.
 //!
 //! All `unsafe` code of the project belongs in this crate, in small functions that state why
-//! they are sound. So far nothing here changes a file.
+//! they are sound. Only `remove.rs` changes files, and only with a permit of the core.
 #![cfg(windows)]
 #![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
 
 mod dir;
 mod handle;
+mod places;
 mod process;
+mod remove;
 mod shell;
 pub use shell::show_error;
 mod volume;
 
+pub use places::{log_path, places};
 pub use process::{cancel_on_ctrl_c, show_cloud_placeholders};
 
+use dsm_core::cleanup::Permit;
 use dsm_core::path::WinPath;
 use dsm_core::platform::*;
 
@@ -40,6 +44,22 @@ impl VolumeProvider for Windows {
 
     fn resolve_root(&self, path: &WinPath) -> Result<RootInfo, SysError> {
         volume::resolve_root(path)
+    }
+}
+
+impl Remover for Windows {
+    fn hold(&self, path: &WinPath, purpose: Purpose) -> Result<Box<dyn HeldItem + '_>, SysError> {
+        Ok(Box::new(remove::hold(path, purpose)?))
+    }
+}
+
+impl RecycleBin for Windows {
+    fn info(&self, root: &str) -> Result<BinInfo, SysError> {
+        remove::bin_info(root)
+    }
+
+    fn empty(&self, root: &str, permit: &Permit) -> Result<(), SysError> {
+        remove::empty_bin(root, permit)
     }
 }
 

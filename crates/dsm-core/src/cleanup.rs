@@ -1,0 +1,645 @@
+//! Removing files, step by step.
+//!
+//! [`CleanupList`] collects items, [`review`] checks them on the disk, [`ReviewedPlan::approve`]
+//! needs the figures the user saw, and [`run`] checks every item once more right before it is
+//! removed. Each step has its own type that only this module can create, so code that skips a
+//! step does not compile.
+
+use crate::log::{ActionLog, Event, Kind};
+use crate::path::WinPath;
+use crate::platform::*;
+use crate::protect::Places;
+use crate::scan::CancelToken;
+use crate::tree::{NodeId, SizeMode, Tree, flag};
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+/// Proof that all checks were done. Removing calls ask for it; only this module can make one.
+#[derive(Debug)]
+pub struct Permit(());
+
+/// Why an item cannot be removed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Problem {
+    /// Belongs to Windows, to installed programs or to the structure of a user profile.
+    Protected,
+    /// A junction or symbolic link. It uses no space.
+    Link,
+    /// Online only, or contains such files. Removing it would remove the online copy.
+    CloudOnly,
+    /// The scan did not see everything inside the folder.
+    NotFullyScanned,
+    /// Not the same as when it was scanned.
+    Changed,
+    Missing,
+    /// Windows would delete it permanently instead of moving it to the Recycle Bin.
+    CannotRecycle,
+    /// The action log could not be written, so nothing was touched.
+    Log(String),
+    System(SysError),
+}
+
+impl fmt::Display for Problem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Protected => "protected system or program location",
+            Self::Link => "a link, which uses no space",
+            Self::CloudOnly => "online-only files, which would also disappear from the cloud",
+            Self::NotFullyScanned => "contains items the scan could not read or that are excluded",
+            Self::Changed => "changed since the scan",
+            Self::Missing => "no longer there",
+            Self::CannotRecycle => "Windows cannot move it to the Recycle Bin",
+            Self::Log(e) => return write!(f, "the action log could not be written: {e}"),
+            // 32: open in another program. 33: a part is locked.
+            Self::System(e) if matches!(e.code, 32 | 33) => "in use by another program",
+            Self::System(e) if e.code == 5 => "Windows denied access",
+            Self::System(e) => return e.fmt(f),
+        })
+    }
+}
+
+fn system(e: SysError) -> Problem {
+    if matches!(e.code, 2 | 3) { Problem::Missing } else { Problem::System(e) }
+}
+
+// ---- the list -----------------------------------------------------------------------------
+
+/// Items the user collected. Never contains an item together with a folder that holds it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CleanupList {
+    nodes: Vec<NodeId>,
+}
+
+impl CleanupList {
+    pub fn nodes(&self) -> &[NodeId] {
+        &self.nodes
+    }
+
+    /// The item itself, or the folder in the list that contains it.
+    pub fn covering(&self, t: &Tree, n: NodeId) -> Option<NodeId> {
+        let mut at = Some(n);
+        while let Some(x) = at {
+            if self.nodes.contains(&x) {
+                return Some(x);
+            }
+            at = t.parent(x);
+        }
+        None
+    }
+
+    /// Adds an item. Items inside it leave the list, because it includes them.
+    pub fn add(&mut self, t: &Tree, places: &Places, n: NodeId) -> Result<(), Problem> {
+        if let Some(p) = first_look(t, places, n) {
+            return Err(p);
+        }
+        if self.covering(t, n).is_none() {
+            let within = |x: NodeId| {
+                let mut at = t.parent(x);
+                while let Some(p) = at {
+                    if p == n {
+                        return true;
+                    }
+                    at = t.parent(p);
+                }
+                false
+            };
+            self.nodes.retain(|x| !within(*x));
+            self.nodes.push(n);
+        }
+        Ok(())
+    }
+
+    pub fn take_off(&mut self, n: NodeId) {
+        self.nodes.retain(|x| *x != n);
+    }
+
+    pub fn clear(&mut self) {
+        self.nodes.clear();
+    }
+
+    /// Drops items that a rescan replaced. Returns how many.
+    pub fn drop_outdated(&mut self, t: &Tree) -> usize {
+        let before = self.nodes.len();
+        self.nodes.retain(|n| !t.has(*n, flag::REMOVED | flag::EXCLUDED));
+        before - self.nodes.len()
+    }
+}
+
+/// Checks that need no disk access.
+fn first_look(t: &Tree, places: &Places, n: NodeId) -> Option<Problem> {
+    if n == NodeId::TOP || t.parent(n) == Some(NodeId::TOP) || places.protects(&t.path(n)) {
+        Some(Problem::Protected)
+    } else if t.has(n, flag::REMOVED) {
+        Some(Problem::Missing)
+    } else if t.has(n, flag::LINK) {
+        Some(Problem::Link)
+    } else if t.has(n, flag::CLOUD_ONLY) {
+        Some(Problem::CloudOnly)
+    } else if t.has(n, flag::EXCLUDED | flag::UNREAD) || t.totals(n).unread > 0 {
+        Some(Problem::NotFullyScanned)
+    } else {
+        None
+    }
+}
+
+// ---- the plan -----------------------------------------------------------------------------
+
+/// What the scan knew about an item.
+#[derive(Clone, Debug)]
+struct Expected {
+    is_dir: bool,
+    is_link: bool,
+    /// The size in a folder entry can be old for a file with several names.
+    size: Option<u64>,
+    modified: i64,
+    file_id: u128,
+}
+
+impl Expected {
+    fn of(t: &Tree, n: NodeId) -> Self {
+        Self {
+            is_dir: t.has(n, flag::DIR),
+            is_link: t.has(n, flag::LINK),
+            size: (!t.has(n, flag::HARD_LINK)).then(|| t.own_size(n)),
+            modified: t.modified(n),
+            file_id: t.file_id(n),
+        }
+    }
+
+    fn matches(&self, is_dir: bool, is_link: bool, size: u64, modified: i64, file_id: u128) -> bool {
+        self.is_dir == is_dir
+            && self.is_link == is_link
+            && (self.file_id == 0 || file_id == 0 || self.file_id == file_id)
+            // A folder's own time changes with its contents, which are compared one by one.
+            && (is_dir || is_link || (self.modified == modified && self.size.is_none_or(|s| s == size)))
+    }
+
+    fn fits(&self, f: &ItemFacts) -> bool {
+        let e = RawEntry { attributes: f.attributes, reparse_tag: f.reparse_tag, ..Default::default() };
+        self.matches(e.is_dir(), e.is_link(), f.logical, f.modified, f.file_id)
+    }
+}
+
+/// A file that has, or may have, other names.
+#[derive(Clone, Debug)]
+struct Linked {
+    path: WinPath,
+    file_id: u128,
+    allocated: u64,
+    /// The part of `allocated` that is in the size of the plan item.
+    counted: u64,
+}
+
+/// Something inside a folder of the plan.
+#[derive(Clone, Debug)]
+struct Inside {
+    path: WinPath,
+    expected: Expected,
+}
+
+#[derive(Clone, Debug)]
+pub struct PlanItem {
+    pub node: NodeId,
+    pub path: WinPath,
+    pub is_dir: bool,
+    /// Files, not counting folders.
+    pub files: u64,
+    pub allocated: u64,
+    pub logical: u64,
+    /// Space that is free again once the item is really gone. Smaller than `allocated` if
+    /// a file has other names that stay.
+    pub freed: u64,
+    /// The item belongs to a cloud folder, so removing it also removes the online copy.
+    pub synced: bool,
+    pub problem: Option<Problem>,
+    expected: Expected,
+    /// Folders come before their contents.
+    inside: Vec<Inside>,
+    volume: String,
+    linked: Vec<Linked>,
+}
+
+impl PlanItem {
+    /// Paths of everything inside a folder.
+    pub fn contents(&self) -> impl ExactSizeIterator<Item = &WinPath> {
+        self.inside.iter().map(|i| &i.path)
+    }
+}
+
+/// A plan that has not been compared with the disk yet.
+#[derive(Clone, Debug)]
+pub struct DraftPlan {
+    items: Vec<PlanItem>,
+}
+
+impl DraftPlan {
+    pub fn new(t: &Tree, places: &Places, list: &CleanupList) -> Self {
+        let items = list.nodes.iter().map(|&n| Self::item(t, places, n)).collect();
+        Self { items }
+    }
+
+    fn item(t: &Tree, places: &Places, n: NodeId) -> PlanItem {
+        let mut problem = first_look(t, places, n);
+        let mut inside = Vec::new();
+        let mut linked = Vec::new();
+        let mut synced = false;
+        let mut files = 0;
+        let whole_volume = t.root_of(n).is_some_and(|r| r.is_volume_root);
+        let mut look = |x: NodeId, path: &WinPath| {
+            let f = t.flags(x);
+            if f & flag::CLOUD_ONLY != 0 {
+                problem.get_or_insert(Problem::CloudOnly);
+            } else if f & (flag::EXCLUDED | flag::UNREAD) != 0 {
+                problem.get_or_insert(Problem::NotFullyScanned);
+            }
+            // The scan reports ordinary links as links. What is left with this attribute is
+            // a file or folder managed by a cloud service.
+            synced |= f & flag::LINK == 0 && t.attributes(x) & ATTR_REPARSE != 0;
+            if f & (flag::DIR | flag::LINK) == 0 {
+                files += 1;
+                // A scan of a single folder cannot know whether a file has names elsewhere.
+                if f & flag::HARD_LINK != 0 || !whole_volume {
+                    let allocated = t.own_allocated(x);
+                    // An item always shows its own size. Only folder totals leave out further names.
+                    let counted = if x == n || f & flag::COUNTED_ELSEWHERE == 0 { allocated } else { 0 };
+                    linked.push(Linked { path: path.clone(), file_id: t.file_id(x), allocated, counted });
+                }
+            }
+        };
+        let path = t.path(n);
+        look(n, &path);
+        // Parents come before children, so each path is one step longer than a known one.
+        let mut paths: HashMap<NodeId, WinPath> = HashMap::from([(n, path.clone())]);
+        for x in t.descendants(n) {
+            let Some(p) = t.parent(x).and_then(|p| paths.get(&p)).map(|p| p.join(t.name_bytes(x))) else { continue };
+            look(x, &p);
+            if t.has(x, flag::DIR) {
+                paths.insert(x, p.clone());
+            }
+            inside.push(Inside { path: p, expected: Expected::of(t, x) });
+        }
+        let allocated = t.size(n, SizeMode::Allocated);
+        PlanItem {
+            node: n,
+            is_dir: t.has(n, flag::DIR),
+            files,
+            allocated,
+            logical: t.size(n, SizeMode::Logical),
+            freed: allocated,
+            synced,
+            problem,
+            expected: Expected::of(t, n),
+            inside,
+            volume: t.root_of(n).map(|r| r.volume.root.clone()).unwrap_or_default(),
+            linked,
+            path,
+        }
+    }
+}
+
+/// Figures shown to the user. An approval must repeat them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Figures {
+    pub items: usize,
+    pub files: u64,
+    pub allocated: u64,
+    /// Space that is free again once everything is really gone.
+    pub freed: u64,
+}
+
+/// Every item was compared with the disk.
+#[derive(Clone, Debug)]
+pub struct ReviewedPlan {
+    items: Vec<PlanItem>,
+}
+
+/// Compares the plan with the disk. `None` if cancelled.
+pub fn review(
+    mut draft: DraftPlan,
+    remover: &dyn Remover,
+    reader: &dyn DirectoryReader,
+    probe: &dyn FileProbe,
+    places: &Places,
+    cancel: &CancelToken,
+) -> Option<ReviewedPlan> {
+    // How many names of each file the plan removes, and how many the file has.
+    let mut names: HashMap<u128, (u32, u32)> = HashMap::new();
+    let links = |l: &Linked| probe.probe(&l.path).map_or(u32::MAX, |f| f.links);
+    for i in &mut draft.items {
+        if i.problem.is_none() {
+            i.problem = check(i, remover, Purpose::Look, places).err();
+        }
+        if i.problem.is_none() && i.is_dir {
+            i.problem = compare_folder(i, reader, cancel).err();
+        }
+        if i.problem.is_some() {
+            continue;
+        }
+        for l in &i.linked {
+            if cancel.is_cancelled() {
+                return None;
+            }
+            let all = links(l);
+            if l.file_id != 0 {
+                names.entry(l.file_id).or_insert((0, all)).0 += 1;
+            } else if all > 1 {
+                // Other names cannot be found without an ID, so assume that they stay.
+                i.freed -= l.counted.min(i.freed);
+            }
+        }
+    }
+    if cancel.is_cancelled() {
+        return None;
+    }
+    // A file with several names frees space only if all of them go. Count it once.
+    let mut done = HashSet::new();
+    for i in draft.items.iter_mut().filter(|i| i.problem.is_none()) {
+        for l in i.linked.iter().filter(|l| l.file_id != 0) {
+            i.freed -= l.counted.min(i.freed);
+            let (planned, all) = names.get(&l.file_id).copied().unwrap_or((0, u32::MAX));
+            if planned >= all && done.insert(l.file_id) {
+                i.freed += l.allocated;
+            }
+        }
+    }
+    Some(ReviewedPlan { items: draft.items })
+}
+
+impl ReviewedPlan {
+    pub fn items(&self) -> &[PlanItem] {
+        &self.items
+    }
+
+    /// Sums of all items without a problem.
+    pub fn figures(&self) -> Figures {
+        let mut f = Figures::default();
+        for i in self.items.iter().filter(|i| i.problem.is_none()) {
+            f.items += 1;
+            f.files += i.files;
+            f.allocated += i.allocated;
+            f.freed += i.freed;
+        }
+        f
+    }
+
+    /// `seen` are the figures the user agreed to. Items with a problem are left out.
+    pub fn approve(self, method: Method, seen: Figures) -> Option<ApprovedPlan> {
+        if seen != self.figures() || seen.items == 0 {
+            return None;
+        }
+        Some(ApprovedPlan { items: self.items.into_iter().filter(|i| i.problem.is_none()).collect(), method })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Method {
+    Recycle,
+    Delete,
+}
+
+/// The user agreed to remove these items this way.
+#[derive(Debug)]
+pub struct ApprovedPlan {
+    items: Vec<PlanItem>,
+    method: Method,
+}
+
+impl ApprovedPlan {
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+    pub fn method(&self) -> Method {
+        self.method
+    }
+}
+
+// ---- checks -------------------------------------------------------------------------------
+
+/// Opens the item and compares it with the scan. The item stays open as long as the result.
+fn check<'r>(
+    i: &PlanItem,
+    remover: &'r dyn Remover,
+    purpose: Purpose,
+    places: &Places,
+) -> Result<Box<dyn HeldItem + 'r>, Problem> {
+    let held = remover.hold(&i.path, purpose).map_err(system)?;
+    if places.protects(&held.facts().real_path) {
+        return Err(Problem::Protected);
+    }
+    if !i.expected.fits(held.facts()) {
+        return Err(Problem::Changed);
+    }
+    Ok(held)
+}
+
+/// Reads a folder again and fails if anything inside is new, missing or different.
+fn compare_folder(i: &PlanItem, reader: &dyn DirectoryReader, cancel: &CancelToken) -> Result<(), Problem> {
+    let mut known: HashMap<&WinPath, &Expected> = i.inside.iter().map(|x| (&x.path, &x.expected)).collect();
+    let mut list = Listing::default();
+    let folders = i.inside.iter().filter(|x| x.expected.is_dir && !x.expected.is_link).map(|x| &x.path);
+    for folder in std::iter::once(&i.path).chain(folders) {
+        list.names.clear();
+        list.entries.clear();
+        reader.read_dir(folder, &|| cancel.is_cancelled(), &mut list).map_err(system)?;
+        if cancel.is_cancelled() {
+            return Err(Problem::Changed);
+        }
+        for e in &list.entries {
+            let Some(x) = known.remove(&folder.join(list.name(e))) else { return Err(Problem::Changed) };
+            if !x.matches(e.is_dir(), e.is_link(), e.logical, e.modified, e.file_id) {
+                return Err(Problem::Changed);
+            }
+        }
+    }
+    if known.is_empty() { Ok(()) } else { Err(Problem::Changed) }
+}
+
+// ---- carrying it out ----------------------------------------------------------------------
+
+#[derive(Debug, Default)]
+pub struct CleanupProgress {
+    pub items: AtomicU64,
+    pub bytes: AtomicU64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Removed,
+    /// Some contents are gone; these could not be removed.
+    Partly(Vec<(WinPath, Problem)>),
+    /// Nothing was touched.
+    Skipped(Problem),
+}
+
+#[derive(Clone, Debug)]
+pub struct ItemResult {
+    pub node: NodeId,
+    pub path: WinPath,
+    pub allocated: u64,
+    pub outcome: Outcome,
+}
+
+#[derive(Clone, Debug)]
+pub struct CleanupReport {
+    pub method: Method,
+    pub results: Vec<ItemResult>,
+    /// Items that were not started because the user stopped or the log failed.
+    pub not_started: usize,
+    /// Change in free space that the drives report. Other programs influence it too.
+    pub free_change: i64,
+}
+
+/// What a cleanup needs from outside.
+pub struct Tools<'a> {
+    pub platform: &'a dyn ScanPlatform,
+    pub remover: &'a dyn Remover,
+    pub places: &'a Places,
+}
+
+/// Removes the approved items one by one. Stops between items if cancelled.
+pub fn run(
+    plan: ApprovedPlan,
+    tools: &Tools<'_>,
+    log: &mut ActionLog,
+    progress: &CleanupProgress,
+    cancel: &CancelToken,
+) -> CleanupReport {
+    let kind = match plan.method {
+        Method::Recycle => Kind::Recycle,
+        Method::Delete => Kind::Delete,
+    };
+    let mut volumes: Vec<&str> = plan.items.iter().map(|i| i.volume.as_str()).collect();
+    volumes.sort_unstable();
+    volumes.dedup();
+    let free = || -> i64 {
+        let one = |v: &&str| tools.platform.resolve_root(&WinPath::from(*v)).map_or(0, |r| r.volume.free as i64);
+        volumes.iter().map(one).sum()
+    };
+    let before = free();
+    let mut results = Vec::new();
+    for i in &plan.items {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let text = i.path.to_string();
+        let stop;
+        let outcome = match log.write(kind, Event::Start, &text, i.allocated, String::new()) {
+            Err(e) => {
+                stop = true;
+                Outcome::Skipped(Problem::Log(e.to_string()))
+            }
+            Ok(()) => {
+                let outcome = remove(i, plan.method, tools);
+                let (event, message) = match &outcome {
+                    Outcome::Removed => (Event::Done, String::new()),
+                    Outcome::Partly(left) => (Event::Partly, describe(left)),
+                    Outcome::Skipped(p) => (Event::Skipped, p.to_string()),
+                };
+                // Without a log, going on would leave no trace of what was removed.
+                stop = log.write(kind, event, &text, i.allocated, message).is_err();
+                outcome
+            }
+        };
+        if outcome == Outcome::Removed {
+            progress.bytes.fetch_add(i.allocated, Relaxed);
+        }
+        progress.items.fetch_add(1, Relaxed);
+        results.push(ItemResult { node: i.node, path: i.path.clone(), allocated: i.allocated, outcome });
+        if stop {
+            break;
+        }
+    }
+    CleanupReport {
+        method: plan.method,
+        not_started: plan.items.len() - results.len(),
+        results,
+        free_change: free() - before,
+    }
+}
+
+fn describe(left: &[(WinPath, Problem)]) -> String {
+    let first: Vec<String> = left.iter().take(20).map(|(p, e)| format!("{p}: {e}")).collect();
+    format!("{} items stayed. {}", left.len(), first.join("; "))
+}
+
+fn remove(i: &PlanItem, method: Method, tools: &Tools<'_>) -> Outcome {
+    let purpose = match method {
+        Method::Recycle => Purpose::Recycle,
+        Method::Delete => Purpose::Delete,
+    };
+    // The review did the same, but time has passed since.
+    let checked = || {
+        if i.is_dir {
+            // Not cancellable, so a cancel can never look like a change.
+            compare_folder(i, tools.platform, &CancelToken::default())?;
+        }
+        check(i, tools.remover, purpose, tools.places)
+    };
+    let held = match checked() {
+        Ok(h) => h,
+        Err(p) => return Outcome::Skipped(p),
+    };
+    let permit = Permit(());
+    match method {
+        Method::Recycle => match held.recycle(&permit) {
+            Ok(()) => Outcome::Removed,
+            Err(RecycleError::WouldDelete) => Outcome::Skipped(Problem::CannotRecycle),
+            Err(RecycleError::System(e)) => Outcome::Skipped(system(e)),
+        },
+        Method::Delete => delete(i, &*held, tools, &permit),
+    }
+}
+
+fn delete(i: &PlanItem, held: &dyn HeldItem, tools: &Tools<'_>, permit: &Permit) -> Outcome {
+    let real = held.facts().real_path.clone();
+    let mut left = Vec::new();
+    // From the inside out. A folder that still contains something cannot be deleted.
+    for x in i.inside.iter().rev() {
+        let one = || -> Result<(), Problem> {
+            let h = tools.remover.hold(&x.path, Purpose::Delete).map_err(system)?;
+            // Still inside the approved folder, even if a folder in between was replaced by a link.
+            if !h.facts().real_path.is_within(&real) || !x.expected.fits(h.facts()) {
+                return Err(Problem::Changed);
+            }
+            h.delete(permit).map_err(system)
+        };
+        if let Err(p) = one() {
+            // 145: not empty, which only repeats what is reported for its contents.
+            if !(x.expected.is_dir && matches!(&p, Problem::System(e) if e.code == 145)) {
+                left.push((x.path.clone(), p));
+            }
+        }
+    }
+    match held.delete(permit) {
+        Ok(()) => Outcome::Removed,
+        Err(e) if i.inside.is_empty() || left.len() == i.inside.len() => Outcome::Skipped(system(e)),
+        Err(e) => {
+            if left.is_empty() {
+                left.push((i.path.clone(), system(e)));
+            }
+            Outcome::Partly(left)
+        }
+    }
+}
+
+// ---- the Recycle Bin ----------------------------------------------------------------------
+
+/// Empties the Recycle Bin of one drive if it still holds what the user agreed to.
+pub fn empty_bin(bin: &dyn RecycleBin, root: &str, seen: BinInfo, log: &mut ActionLog) -> Result<(), Problem> {
+    if bin.info(root).map_err(system)? != seen {
+        return Err(Problem::Changed);
+    }
+    let line = |log: &mut ActionLog, event, message| log.write(Kind::EmptyRecycleBin, event, root, seen.size, message);
+    line(log, Event::Start, String::new()).map_err(|e| Problem::Log(e.to_string()))?;
+    let result = bin.empty(root, &Permit(())).map_err(system);
+    let (event, message) = match &result {
+        Ok(()) => (Event::Done, String::new()),
+        Err(p) => (Event::Failed, p.to_string()),
+    };
+    line(log, event, message).map_err(|e| Problem::Log(e.to_string()))?;
+    result
+}

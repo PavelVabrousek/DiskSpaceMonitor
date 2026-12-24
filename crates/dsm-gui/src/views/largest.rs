@@ -75,7 +75,11 @@ pub fn show(ui: &mut Ui, s: &mut Session, state: &mut ListState, out: &mut Vec<A
         symbol(ui.painter(), pos2(c.name.left() + 6.0, rect.center().y), &item, &p);
         let mut name = c.name;
         name.min.x += 20.0;
-        line(ui.painter(), name, Align2::LEFT_CENTER, &item.name, 13.5, p.text);
+        let used = line(ui.painter(), name, Align2::LEFT_CENTER, &item.name, 13.5, p.text);
+        if s.cleaning.contains(n) {
+            name.min.x += used + 8.0;
+            line(ui.painter(), name, Align2::LEFT_CENTER, text::LISTED, 12.0, p.accent);
+        }
         line(ui.painter(), c.folder, Align2::LEFT_CENTER, &item.folder, 12.5, p.quiet);
         line(ui.painter(), c.size, Align2::RIGHT_CENTER, &item.size_text, 13.0, p.text);
         line(ui.painter(), c.changed, Align2::RIGHT_CENTER, &item.changed, 12.5, p.quiet);

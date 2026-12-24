@@ -97,8 +97,7 @@ fn card(ui: &mut Ui, d: &mut Drive, choice: &mut Option<Choice>) {
                 ui.weak(&v.file_system);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let label = RichText::new(text::SCAN).color(eframe::egui::Color32::WHITE);
-                    let fill = eframe::egui::Color32::from_rgb(0x23, 0x70, 0xCD);
-                    let b = ui.add_enabled(v.total > 0, Button::new(label).fill(fill).min_size(vec2(76.0, 28.0)));
+                    let b = ui.add_enabled(v.total > 0, Button::new(label).fill(p.button).min_size(vec2(76.0, 28.0)));
                     if b.clicked() {
                         *choice = Some(Choice::Scan(vec![path(v)]));
                     }

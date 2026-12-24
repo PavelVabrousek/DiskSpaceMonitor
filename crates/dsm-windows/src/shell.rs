@@ -11,7 +11,7 @@ use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW, 
 use windows::core::{PCWSTR, w};
 
 /// Shell functions do not accept the `\\?\` prefix, so this is the plain path with a NUL.
-fn text(path: &WinPath) -> Vec<u16> {
+pub fn text(path: &WinPath) -> Vec<u16> {
     let mut v = path.to_wide();
     v.push(0);
     v
@@ -19,7 +19,7 @@ fn text(path: &WinPath) -> Vec<u16> {
 
 /// Runs `work` on a new thread that is set up for the shell. Other programs can take long to
 /// answer, and the window must not wait for them.
-fn on_shell_thread<T: Send>(work: impl FnOnce() -> T + Send) -> Option<T> {
+pub fn on_shell_thread<T: Send>(work: impl FnOnce() -> T + Send) -> Option<T> {
     std::thread::scope(|s| {
         s.spawn(|| {
             // SAFETY: the first COM call on this new thread.

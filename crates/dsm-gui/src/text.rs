@@ -1,5 +1,7 @@
 //! Every text of the interface, in one place for translation.
 
+use dsm_core::cleanup::{Figures, Method};
+use dsm_core::export::format_size;
 use dsm_core::stats::Category;
 
 pub const APP: &str = "DiskSpaceMonitor";
@@ -82,6 +84,34 @@ pub const ADD: &str = "Add";
 pub const REMOVE: &str = "Remove";
 pub const SKIPPED_TITLE: &str = "Folders that could not be read";
 
+pub const CLEANUP: &str = "Cleanup list";
+pub const ADD_TO_LIST: &str = "Add to cleanup list";
+pub const TAKE_OFF: &str = "Take off the cleanup list";
+pub const LISTED: &str = "in cleanup list";
+pub const CLEANUP_EMPTY: &str = "The list is empty. Right-click a file or folder and choose \"Add to cleanup list\", or select it and press Delete.";
+pub const REVIEWING: &str = "Comparing the list with the disk\u{2026}";
+pub const RECYCLE: &str = "Move to Recycle Bin";
+pub const DELETE: &str = "Delete permanently\u{2026}";
+pub const CLOSE: &str = "Close";
+pub const CANCEL: &str = "Cancel";
+pub const CLEAR_LIST: &str = "Clear list";
+pub const HARD_LINKS: &str = "Some files have other names that stay, so their space is not freed.";
+pub const SYNCED: &str = "Some items are in a cloud folder. Removing them also removes the online copy.";
+pub const STOP_AFTER: &str = "Stop after this item";
+pub const STOPPING: &str = "Stopping after this item\u{2026}";
+pub const BACK_TO_LIST: &str = "Back to the list";
+pub const OPEN_LOG: &str = "Open log";
+pub const RECYCLE_BIN: &str = "Recycle Bin";
+pub const BIN_HINT: &str = "The space is free once the Recycle Bin is emptied. Until then you can restore everything.";
+pub const EMPTY_ALL: &str = "Empty all\u{2026}";
+pub const EMPTY_NOW: &str = "Empty now";
+pub const NO_LOG_FOLDER: &str = "The folder for the action log was not found, so nothing was removed";
+pub const LIST_CHANGED: &str = "The list has changed. Please check it again";
+pub const UNFINISHED: &str = "The last cleanup was interrupted";
+pub const UNFINISHED_TEXT: &str =
+    "The app closed while it worked on these items. Please check whether they still exist:";
+pub const UNDERSTOOD: &str = "OK";
+
 pub const LINK: &str = "link, not entered";
 pub const CLOUD_ONLY: &str = "online only";
 pub const EXCLUDED: &str = "excluded";
@@ -159,6 +189,73 @@ pub fn could_not_start(why: &str) -> String {
 }
 pub fn files(n: u64) -> String {
     if n == 1 { "1 file".into() } else { format!("{} files", thousands(n)) }
+}
+
+fn items(n: u64) -> String {
+    if n == 1 { "1 item".into() } else { format!("{} items", thousands(n)) }
+}
+pub fn cleanup_button(n: usize) -> String {
+    if n == 0 { CLEANUP.into() } else { format!("{CLEANUP} ({n})") }
+}
+pub fn take_off(path: &str) -> String {
+    format!("Take off {path}")
+}
+pub fn contents_of(path: &str) -> String {
+    format!("Contents of {path}")
+}
+pub fn selected(f: &Figures) -> String {
+    format!("{} with {}, {}", items(f.items as u64), files(f.files), format_size(f.allocated))
+}
+pub fn frees(size: &str) -> String {
+    format!("The Recycle Bin keeps the space in use until it is emptied. Then {size} will be free.")
+}
+pub fn left_out(n: usize) -> String {
+    format!("{} will not be touched, for the reason shown.", items(n as u64))
+}
+pub fn confirm_delete(f: &Figures) -> String {
+    format!("Permanently delete {}? They do not go to the Recycle Bin, and this cannot be undone.", selected(f))
+}
+pub fn delete_now(n: usize) -> String {
+    format!("Delete {} permanently", items(n as u64))
+}
+pub fn cleaning(method: Method, done: u64, all: usize) -> String {
+    let what = match method {
+        Method::Recycle => "Moving to the Recycle Bin",
+        Method::Delete => "Deleting permanently",
+    };
+    format!("{what}: {} of {}", thousands(done), items(all as u64))
+}
+pub fn removed(method: Method, n: usize, size: &str) -> String {
+    let n = n as u64;
+    match method {
+        Method::Recycle => format!("Moved to the Recycle Bin: {}, {size}", items(n)),
+        Method::Delete => format!("Deleted permanently: {}, {size}", items(n)),
+    }
+}
+pub fn not_started(n: usize) -> String {
+    format!("Stopped before {} could be handled.", items(n as u64))
+}
+pub fn free_change(change: i64, size: &str) -> String {
+    match change {
+        0 => "Free space did not change.".into(),
+        1.. => format!("Free space grew by {size}."),
+        _ => format!("Free space shrank by {size}, because other programs wrote files meanwhile."),
+    }
+}
+pub fn stayed(n: usize) -> String {
+    format!("{} stayed or could only be removed in part:", items(n as u64))
+}
+pub fn partly(path: &str, n: usize) -> String {
+    format!("{path}: removed except for {}", items(n as u64))
+}
+pub fn bin(n: u64, size: &str) -> String {
+    if n == 0 { "empty".into() } else { format!("{}, {size}", items(n)) }
+}
+pub fn empty_drive(root: &str) -> String {
+    format!("Empty {}\u{2026}", root.trim_end_matches('\\'))
+}
+pub fn confirm_empty(n: u64, size: &str) -> String {
+    format!("Delete {} ({size}) from the Recycle Bin for good? This cannot be undone.", items(n))
 }
 
 /// `1234567` as `1,234,567`.

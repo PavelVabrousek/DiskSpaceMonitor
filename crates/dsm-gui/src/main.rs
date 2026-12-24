@@ -3,7 +3,6 @@
 
 #[cfg(windows)]
 fn main() {
-    use std::sync::Arc;
     dsm_windows::show_cloud_placeholders();
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
@@ -14,10 +13,7 @@ fn main() {
     let result = eframe::run_native(
         "DiskSpaceMonitor",
         options,
-        Box::new(|cc| {
-            let os = Arc::new(dsm_windows::Windows);
-            Ok(Box::new(dsm_gui::App::new(&cc.egui_ctx, os.clone(), os)))
-        }),
+        Box::new(|cc| Ok(Box::new(dsm_gui::App::new(&cc.egui_ctx, dsm_gui::windows_system())))),
     );
     if let Err(e) = result {
         dsm_windows::show_error(&dsm_gui::could_not_start(&e.to_string()));

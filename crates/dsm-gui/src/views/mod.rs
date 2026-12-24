@@ -1,6 +1,8 @@
 //! The parts of the window. They draw the session and return what the user asked for.
 
 pub mod bars;
+pub mod bin;
+pub mod cleanup;
 pub mod largest;
 pub mod map;
 pub mod start;
@@ -23,6 +25,8 @@ pub enum Action {
     Open(NodeId),
     ShowInExplorer(NodeId),
     CopyPath(NodeId),
+    /// Adds the item to the cleanup list, or takes it off.
+    Cleanup(NodeId),
     Properties(NodeId),
     Rescan(NodeId),
     Exclude(NodeId),
@@ -47,6 +51,9 @@ pub fn item_menu(ui: &mut Ui, s: &mut Session, n: NodeId, out: &mut Vec<Action>)
     choice(ui, text::PROPERTIES, true, Action::Properties(n));
     ui.separator();
     let idle = !s.is_busy();
+    let listed = s.cleaning.contains(n);
+    let label = if listed { text::TAKE_OFF } else { text::ADD_TO_LIST };
+    choice(ui, label, idle && !item.is_root, Action::Cleanup(n));
     if item.is_dir {
         choice(ui, text::RESCAN_FOLDER, idle && item.note != text::LINK, Action::Rescan(n));
     }
@@ -166,6 +173,17 @@ pub fn row_base(ui: &Ui, id: Id, rect: Rect, selected: bool, focused: bool, p: &
         ui.painter().rect_filled(rect, 4.0, p.hover);
     }
     r
+}
+
+/// The mark of something that can be opened or closed.
+pub fn arrow(painter: &Painter, center: egui::Pos2, open: bool, color: Color32) {
+    let points = if open {
+        [vec2(-4.5, -2.5), vec2(4.5, -2.5), vec2(0.0, 3.5)]
+    } else {
+        [vec2(-2.5, -4.5), vec2(3.5, 0.0), vec2(-2.5, 4.5)]
+    };
+    let points = points.map(|v| center + v).to_vec();
+    painter.add(egui::Shape::convex_polygon(points, color, (0.0, Color32::TRANSPARENT)));
 }
 
 /// A folder symbol, or a square in the color of the file's category.

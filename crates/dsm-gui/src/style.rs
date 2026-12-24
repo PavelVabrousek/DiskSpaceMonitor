@@ -17,6 +17,11 @@ pub struct Palette {
     pub quiet: Color32,
     pub accent: Color32,
     pub warning: Color32,
+    /// Text and outlines of actions that cannot be undone.
+    pub danger: Color32,
+    /// Behind white text.
+    pub danger_fill: Color32,
+    pub button: Color32,
     dark: bool,
 }
 
@@ -34,6 +39,9 @@ const LIGHT: Palette = Palette {
     quiet: rgb(0x5F5F5F),
     accent: rgb(0x2370CD),
     warning: rgb(0x9A4B00),
+    danger: rgb(0xB3261E),
+    danger_fill: rgb(0xB3261E),
+    button: rgb(0x2370CD),
     dark: false,
 };
 const DARK: Palette = Palette {
@@ -46,6 +54,9 @@ const DARK: Palette = Palette {
     quiet: rgb(0xA6A6A6),
     accent: rgb(0x519CED),
     warning: rgb(0xF0A04B),
+    danger: rgb(0xFF8A80),
+    danger_fill: rgb(0xB3261E),
+    button: rgb(0x2370CD),
     dark: true,
 };
 
@@ -107,6 +118,7 @@ pub fn install(ctx: &egui::Context) {
             s.spacing.item_spacing = Vec2::new(8.0, 6.0);
             s.spacing.button_padding = Vec2::new(10.0, 4.0);
             s.spacing.interact_size.y = 26.0;
+            s.spacing.window_margin = egui::Margin::same(16);
             let v = &mut s.visuals;
             v.panel_fill = p.surface;
             v.window_fill = p.surface;

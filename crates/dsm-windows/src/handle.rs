@@ -43,24 +43,46 @@ impl Drop for Handle {
 impl Handle {
     /// Opens an existing item while others may still read, write, rename or delete it.
     pub fn open(path: &[u16], access: u32, flags: FILE_FLAGS_AND_ATTRIBUTES) -> windows::core::Result<Self> {
+        Self::open_shared(path, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, flags)
+    }
+
+    /// `share` says what other programs may do while the item is open.
+    pub fn open_shared(
+        path: &[u16],
+        access: u32,
+        share: FILE_SHARE_MODE,
+        flags: FILE_FLAGS_AND_ATTRIBUTES,
+    ) -> windows::core::Result<Self> {
         debug_assert_eq!(path.last(), Some(&0));
         // SAFETY: `path` ends with NUL and outlives the call.
-        let h = unsafe {
-            CreateFileW(
-                PCWSTR(path.as_ptr()),
-                access,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                None,
-                OPEN_EXISTING,
-                flags,
-                None,
-            )
-        }?;
+        let h = unsafe { CreateFileW(PCWSTR(path.as_ptr()), access, share, None, OPEN_EXISTING, flags, None) }?;
         Ok(Self(h))
     }
 
     pub fn raw(&self) -> HANDLE {
         self.0
+    }
+
+    /// The location without links and short names, and without the `\\\\?\\` prefix.
+    pub fn real_path(&self) -> windows::core::Result<WinPath> {
+        let mut buf = vec![0u16; 1024];
+        loop {
+            // SAFETY: the buffer is writable, and the call gets its length.
+            let n = unsafe { GetFinalPathNameByHandleW(self.0, &mut buf, FILE_NAME_NORMALIZED) } as usize;
+            if n == 0 {
+                return Err(windows::core::Error::from_thread());
+            }
+            if n < buf.len() {
+                let p = WinPath::from_wide(&buf[..n]);
+                let b = p.as_bytes();
+                return Ok(if let Some(share) = b.strip_prefix(br"\\?\UNC\") {
+                    WinPath::from_bytes([br"\\", share].concat())
+                } else {
+                    WinPath::from_bytes(b.strip_prefix(br"\\?\").unwrap_or(b).to_vec())
+                });
+            }
+            buf.resize(n + 1, 0);
+        }
     }
 
     /// Reads one fixed-size information structure.
