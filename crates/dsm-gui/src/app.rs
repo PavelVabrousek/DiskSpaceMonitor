@@ -1,16 +1,19 @@
 //! The window: puts the views together and carries out what they ask for.
 
 use crate::cleaning::{Cleaning, Stage};
+use crate::reclaim::{Finds, Page, PlaceStage};
 use crate::session::Session;
-use crate::views::{Action, ListState, bars, bin, cleanup, largest, map, start, tree, types};
+use crate::views::{Action, ListState, bars, bin, choose, cleanup, largest, map, reclaim, start, tree, types};
 use crate::{style, text};
-use dsm_core::cleanup::{CleanupReport, ReviewedPlan, empty_bin};
+use dsm_core::cleanup::known::{Known, Measured, PlaceReport, look};
+use dsm_core::cleanup::{CleanupReport, ReviewedPlan, Tools, empty_bin};
+use dsm_core::duplicates::{Duplicates, Keep};
 use dsm_core::exclude::Exclusions;
 use dsm_core::log::{self, ActionLog, Event as LogEvent, Line};
 use dsm_core::path::WinPath;
-use dsm_core::platform::{BinInfo, RecycleBin, Remover, ScanPlatform, Shell, SysError, VolumeInfo};
+use dsm_core::platform::{BinInfo, ContentReader, RecycleBin, Remover, ScanPlatform, Shell, SysError, VolumeInfo};
 use dsm_core::protect::Places;
-use dsm_core::scan::Phase;
+use dsm_core::scan::{CancelToken, Phase};
 use dsm_core::tree::{NodeId, SizeMode};
 use eframe::egui::{
     self, Align, Button, CentralPanel, Context, Event, Frame, Key, Layout, Margin, Modifiers, Panel, ScrollArea,
@@ -27,13 +30,20 @@ pub struct System {
     pub disk: Arc<dyn ScanPlatform>,
     pub shell: Arc<dyn Shell>,
     pub remover: Arc<dyn Remover>,
+    pub contents: Arc<dyn ContentReader>,
     pub bin: Arc<dyn RecycleBin>,
     pub places: Arc<Places>,
     /// The file that records every removal. Nothing is removed without it.
     pub log: Option<PathBuf>,
 }
 
-/// Results of work on other threads.
+impl System {
+    pub(crate) fn tools(&self) -> Tools<'_> {
+        Tools { platform: &*self.disk, remover: &*self.remover, contents: &*self.contents, places: &self.places }
+    }
+}
+
+/// Results of work on other threads. A number tells for which scan they are.
 enum Message {
     Drives(Vec<VolumeInfo>),
     Folder(WinPath),
@@ -43,6 +53,14 @@ enum Message {
     Bins(bin::Bins),
     Emptied(Option<String>),
     Unfinished(Vec<Line>),
+    Searched(u64, Option<Duplicates>),
+    Finds(u64, u64, Finds),
+    Measured(u64, Measured),
+    AllMeasured(u64),
+    PlaceChecked(u64, Option<Measured>),
+    PlaceCleaned(u64, PlaceReport, Vec<WinPath>),
+    KeepIn(WinPath),
+    Protect(WinPath),
 }
 
 pub struct App {
@@ -69,6 +87,8 @@ pub struct App {
     types: ListState,
     map: map::MapState,
     review: ListState,
+    choose: ListState,
+    place: ListState,
     bins: bin::BinState,
     unfinished: Vec<Line>,
     /// The window was closed during a cleanup and closes when the current item is done.
@@ -100,6 +120,8 @@ impl App {
             types: ListState::default(),
             map: map::MapState::default(),
             review: ListState::default(),
+            choose: ListState::default(),
+            place: ListState::default(),
             bins: bin::BinState::default(),
             unfinished: Vec::new(),
             closing: false,
@@ -214,12 +236,164 @@ impl App {
                     self.bins.message = problem;
                     self.load_bins();
                 }
-                Message::Unfinished(l) => self.unfinished = l,
                 Message::Failed(e) => self.notice = Some((e, Instant::now())),
+                Message::Unfinished(l) => self.unfinished = l,
+                m => self.receive_finds(m),
             }
         }
         if self.notice.as_ref().is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(10)) {
             self.notice = None;
+        }
+    }
+
+    /// Results for the page that shows where space can be freed.
+    fn receive_finds(&mut self, m: Message) {
+        let system = self.system.clone();
+        let Some(s) = &mut self.session else { return };
+        let id = s.reclaim.id;
+        match m {
+            Message::Searched(i, found) if i == id => {
+                s.searched(found);
+                self.choose = ListState::with_focus();
+            }
+            Message::Finds(i, number, f) if i == id => s.loaded_finds(number, f),
+            Message::Measured(i, m) if i == id => s.measured(m),
+            Message::AllMeasured(i) if i == id => s.reclaim.measuring = false,
+            Message::PlaceChecked(i, Some(m)) if i == id => {
+                s.measured(m.clone());
+                if let Some(d) = s.reclaim.place.as_mut().filter(|d| d.known == m.known) {
+                    d.stage = PlaceStage::Ready(m);
+                }
+            }
+            Message::PlaceCleaned(i, report, folders) if i == id => {
+                let known = report.known;
+                if let Some(d) = &mut s.reclaim.place {
+                    d.stage = PlaceStage::Done(report);
+                }
+                s.changed_outside(&folders);
+                self.measure(vec![known]);
+            }
+            Message::KeepIn(folder) => {
+                let other = s.choose(&system, &Keep::InFolder(folder));
+                if other > 0 {
+                    self.notice = Some((text::no_copy_there(other), Instant::now()));
+                }
+            }
+            Message::Protect(folder) => s.shield(folder, true),
+            _ => {}
+        }
+    }
+
+    /// Finds out how much is in known places such as the temporary folder.
+    fn measure(&mut self, which: Vec<Known>) {
+        let Some(s) = &mut self.session else { return };
+        s.reclaim.measuring = true;
+        let (id, system, sender, ctx) = (s.reclaim.id, self.system.clone(), self.sender.clone(), self.ctx.clone());
+        self.in_background(move || {
+            for k in which {
+                if let Some(m) = look(k, &system.tools(), crate::reclaim::now(), &CancelToken::default()) {
+                    sender.send(Message::Measured(id, m)).ok()?;
+                    ctx.request_repaint();
+                }
+            }
+            Some(Message::AllMeasured(id))
+        });
+    }
+
+    fn load_finds(&mut self) {
+        let Some(s) = &mut self.session else { return };
+        let work = s.load_finds(&self.system);
+        self.in_background(move || {
+            let (id, number, f) = work();
+            Some(Message::Finds(id, number, f))
+        });
+    }
+
+    fn open_reclaim(&mut self) {
+        let Some(s) = &mut self.session else { return };
+        s.reclaim.open = true;
+        s.reclaim.page = Page::Cards;
+        self.load_finds();
+        self.measure(Known::all().collect());
+        self.load_bins();
+    }
+
+    fn open_log(&self) {
+        let (shell, log) = (self.system.shell.clone(), self.system.log.clone());
+        self.in_background(move || {
+            let path = WinPath::from(log?.to_str()?);
+            let e = shell.open(&path).err()?;
+            Some(Message::Failed(text::could_not(text::OPEN_LOG, &e.to_string())))
+        });
+    }
+
+    fn pick(&self, done: fn(WinPath) -> Message) {
+        let shell = self.system.shell.clone();
+        self.in_background(move || shell.pick_folder().map(done));
+    }
+
+    fn reclaim_request(&mut self, r: reclaim::Request) {
+        let Some(s) = &mut self.session else { return };
+        match r {
+            reclaim::Request::Search => {
+                if s.reclaim.search.is_none() && !s.is_busy() {
+                    let work = s.start_search(&self.system);
+                    self.in_background(move || {
+                        let (id, found) = work();
+                        Some(Message::Searched(id, found))
+                    });
+                }
+            }
+            reclaim::Request::Finds => self.load_finds(),
+            reclaim::Request::Bins => self.bins.open = true,
+            reclaim::Request::Settings => {
+                let shell = self.system.shell.clone();
+                self.in_background(move || {
+                    let e = shell.storage_settings().err()?;
+                    Some(Message::Failed(text::could_not(text::OPEN_SETTINGS, &e.to_string())))
+                });
+            }
+            reclaim::Request::Check(k) => {
+                self.place = ListState::default();
+                let work = s.check_place(&self.system, k);
+                self.in_background(move || {
+                    let (id, m) = work();
+                    Some(Message::PlaceChecked(id, m))
+                });
+            }
+            reclaim::Request::Clean => match s.clean_place(&self.system) {
+                Ok(work) => self.in_background(move || {
+                    let (id, report, folders) = work();
+                    Some(Message::PlaceCleaned(id, report, folders))
+                }),
+                Err(e) => self.notice = Some((e, Instant::now())),
+            },
+            reclaim::Request::OpenLog => self.open_log(),
+        }
+    }
+
+    fn choose_request(&mut self, r: choose::Request) {
+        let Some(s) = &mut self.session else { return };
+        if s.is_busy() || s.cleaning.is_running() {
+            return;
+        }
+        match r {
+            choose::Request::Choose(k) => _ = s.choose(&self.system, &k),
+            choose::Request::KeepIn => self.pick(Message::KeepIn),
+            choose::Request::Protect => self.pick(Message::Protect),
+            choose::Request::Unprotect(f) => s.shield(f, false),
+            choose::Request::ChooseNone => s.choose_none(),
+            choose::Request::ShowFolders(on) => {
+                s.reclaim.show_folders = on;
+                s.reclaim.make_rows();
+                self.choose = ListState::with_focus();
+            }
+            choose::Request::Forget => s.forget_duplicates(),
+            choose::Request::All(k, on) => {
+                if let Some(p) = s.list_all(&self.system, k, on) {
+                    self.notice = Some((text::could_not(text::ADD_TO_LIST, &p.to_string()), Instant::now()));
+                }
+            }
         }
     }
 
@@ -246,12 +420,12 @@ impl App {
                     return;
                 }
                 let c = &mut s.cleaning;
-                let result = if c.list.nodes().contains(&n) {
+                let result = if c.list.contains(n) {
                     c.list.take_off(n);
                     Ok(())
                 } else {
                     let t = s.tree.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    c.list.add(&t, &self.system.places, n)
+                    c.list.add(&t, &self.system.places, &s.reclaim.found, n)
                 };
                 match result {
                     Ok(()) => c.changed(),
@@ -282,7 +456,7 @@ impl App {
 
     fn keys(&mut self, ui: &Ui, actions: &mut Vec<Action>) {
         let Some(s) = &mut self.session else { return };
-        if s.cleaning.open || self.bins.open || !self.unfinished.is_empty() {
+        if s.cleaning.open || s.reclaim.open || self.bins.open || !self.unfinished.is_empty() {
             return;
         }
         if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
@@ -313,6 +487,7 @@ impl App {
         let mut close = false;
         let mut again = None;
         let mut open_bins = false;
+        let mut open_reclaim = false;
         ui.horizontal(|ui| {
             if let Some(s) = &self.session {
                 if ui.button(text::DRIVES).clicked() {
@@ -340,6 +515,12 @@ impl App {
             }
             if let Some(s) = &mut self.session {
                 ui.separator();
+                if ui.selectable_label(!s.reclaim.open, text::EXPLORE).clicked() {
+                    s.reclaim.open = false;
+                }
+                let free = ui.add_enabled(!s.is_busy(), Button::selectable(s.reclaim.open, text::RECLAIM));
+                open_reclaim = free.clicked();
+                ui.separator();
                 let label = text::cleanup_button(s.cleaning.list.nodes().len());
                 if ui.add_enabled(!s.is_busy(), Button::new(label)).clicked() {
                     s.cleaning.open = true;
@@ -355,6 +536,9 @@ impl App {
                 }
             });
         });
+        if open_reclaim {
+            self.open_reclaim();
+        }
         if open_bins {
             self.bins.open = true;
             self.load_bins();
@@ -398,7 +582,7 @@ impl App {
         {
             match cleanup::show(ctx, &mut s.cleaning, &mut self.review) {
                 Some(cleanup::Request::Review) => {
-                    let work = s.cleaning.start_review(&self.system, &s.tree);
+                    let work = s.cleaning.start_review(&self.system, &s.tree, s.reclaim.found.clone());
                     self.in_background(move || {
                         let (n, plan) = work();
                         Some(Message::Reviewed(n, plan))
@@ -410,20 +594,20 @@ impl App {
                         Err(e) => self.notice = Some((e, Instant::now())),
                     }
                 }
-                Some(cleanup::Request::OpenLog) => {
-                    let (shell, log) = (self.system.shell.clone(), self.system.log.clone());
-                    self.in_background(move || {
-                        let path = WinPath::from(log?.to_str()?);
-                        let e = shell.open(&path).err()?;
-                        Some(Message::Failed(text::could_not(text::OPEN_LOG, &e.to_string())))
-                    });
-                }
+                Some(cleanup::Request::OpenLog) => self.open_log(),
                 Some(cleanup::Request::RecycleBin) => {
                     s.cleaning.open = false;
                     s.cleaning.stage = Stage::Unchecked;
                     self.bins.open = true;
                 }
                 None => {}
+            }
+        }
+        if let Some(s) = &mut self.session {
+            let mut ask = Vec::new();
+            reclaim::place(ctx, &mut s.reclaim, &mut self.place, &mut ask);
+            for r in ask {
+                self.reclaim_request(r);
             }
         }
         if self.bins.open {
@@ -459,13 +643,16 @@ impl App {
 
     /// Lets a running cleanup finish its current item before the window closes.
     fn close_carefully(&mut self, ctx: &Context) {
-        let running = self.session.as_ref().is_some_and(|s| s.cleaning.is_running());
+        let running = self.session.as_ref().is_some_and(|s| s.cleaning.is_running() || s.reclaim.is_cleaning());
         if ctx.input(|i| i.viewport().close_requested()) && running {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.closing = true;
             if let Some(Session { cleaning: Cleaning { stage: Stage::Running { cancel, .. }, .. }, .. }) = &self.session
             {
                 cancel.cancel();
+            }
+            if let Some(d) = self.session.as_ref().and_then(|s| s.reclaim.place.as_ref()) {
+                d.cancel.cancel();
             }
         } else if self.closing && !running {
             self.closing = false;
@@ -539,6 +726,8 @@ impl eframe::App for App {
         let bar = Frame::new().fill(p.raised).inner_margin(Margin::symmetric(10, 7));
         let pane = Frame::new().fill(p.surface).inner_margin(Margin { left: 4, right: 4, top: 6, bottom: 2 });
         let mut actions = Vec::new();
+        let mut reclaims = Vec::new();
+        let mut choices = Vec::new();
         if let Some(s) = &mut self.session {
             s.update(&ctx);
             if let Some(n) = s.next_rescan() {
@@ -550,10 +739,22 @@ impl eframe::App for App {
 
         let notice = self.notice.as_ref().map(|n| n.0.as_str());
         if let Some(s) = &mut self.session {
-            Panel::top("filters").frame(bar.fill(p.surface)).show(ui, |ui| bars::filters(ui, s));
+            if !s.reclaim.open {
+                Panel::top("filters").frame(bar.fill(p.surface)).show(ui, |ui| bars::filters(ui, s));
+            }
             Panel::bottom("status")
                 .frame(bar.inner_margin(Margin::symmetric(10, 3)))
                 .show(ui, |ui| bars::status(ui, s, notice, &mut self.show_skipped));
+        }
+        if let Some(s) = self.session.as_mut().filter(|s| s.reclaim.open) {
+            CentralPanel::no_frame().frame(pane.inner_margin(Margin::symmetric(8, 8))).show(ui, |ui| {
+                match s.reclaim.page {
+                    Page::Cards => reclaim::show(ui, s, self.bins.bins.as_ref(), &mut reclaims),
+                    Page::Duplicates => choose::duplicates(ui, s, &mut self.choose, &mut actions, &mut choices),
+                    Page::Items(k) => choose::items(ui, s, k, &mut self.choose, &mut actions, &mut choices),
+                }
+            });
+        } else if let Some(s) = &mut self.session {
             let width = ui.available_width();
             Panel::left("tree")
                 .frame(pane)
@@ -609,6 +810,12 @@ impl eframe::App for App {
         self.windows(&ctx);
         self.dialogs(&ctx);
         self.close_carefully(&ctx);
+        for r in reclaims {
+            self.reclaim_request(r);
+        }
+        for r in choices {
+            self.choose_request(r);
+        }
         for a in actions {
             self.run(a);
         }

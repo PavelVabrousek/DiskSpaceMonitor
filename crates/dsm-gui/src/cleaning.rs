@@ -3,8 +3,8 @@
 use crate::System;
 use crate::worker::SharedTree;
 use dsm_core::cleanup::*;
+use dsm_core::duplicates::Duplicates;
 use dsm_core::log::ActionLog;
-use dsm_core::protect::Places;
 use dsm_core::scan::CancelToken;
 use dsm_core::tree::NodeId;
 use std::collections::HashSet;
@@ -34,6 +34,8 @@ pub struct Cleaning {
     pub expanded: HashSet<NodeId>,
     /// Counts reviews, so the result of an outdated one is ignored.
     number: u64,
+    /// Counts changes of the list.
+    pub version: u64,
 }
 
 impl Default for Cleaning {
@@ -45,6 +47,7 @@ impl Default for Cleaning {
             confirm_delete: false,
             expanded: HashSet::new(),
             number: 0,
+            version: 0,
         }
     }
 }
@@ -55,7 +58,7 @@ pub type Work<T> = Box<dyn FnOnce() -> T + Send>;
 impl Cleaning {
     /// True if the item itself is in the list. Contents of listed folders are not marked.
     pub fn contains(&self, n: NodeId) -> bool {
-        self.list.nodes().contains(&n)
+        self.list.contains(n)
     }
 
     pub fn is_running(&self) -> bool {
@@ -64,6 +67,7 @@ impl Cleaning {
 
     /// Call after every change of the list.
     pub fn changed(&mut self) {
+        self.version += 1;
         if let Stage::Reviewing(c) = &self.stage {
             c.cancel();
         }
@@ -73,17 +77,21 @@ impl Cleaning {
         }
     }
 
-    pub fn start_review(&mut self, system: &System, tree: &SharedTree) -> Work<(u64, Option<ReviewedPlan>)> {
+    pub fn start_review(
+        &mut self,
+        system: &System,
+        tree: &SharedTree,
+        found: Arc<Duplicates>,
+    ) -> Work<(u64, Option<ReviewedPlan>)> {
         self.number += 1;
         self.confirm_delete = false;
         let cancel = CancelToken::default();
         self.stage = Stage::Reviewing(cancel.clone());
         let (system, tree, list, number) = (system.clone(), tree.clone(), self.list.clone(), self.number);
         Box::new(move || {
-            let places: &Places = &system.places;
-            let draft = DraftPlan::new(&tree.read().unwrap_or_else(PoisonError::into_inner), places, &list);
-            let disk = &*system.disk;
-            (number, review(draft, &*system.remover, disk, disk, places, &cancel))
+            let draft =
+                DraftPlan::new(&tree.read().unwrap_or_else(PoisonError::into_inner), &system.places, &list, &found);
+            (number, review(draft, &system.tools(), &cancel))
         })
     }
 
@@ -113,8 +121,7 @@ impl Cleaning {
         self.stage = Stage::Running { method, items: plan.len(), progress: progress.clone(), cancel: cancel.clone() };
         let (system, tree) = (system.clone(), tree.clone());
         Ok(Box::new(move || {
-            let tools = Tools { platform: &*system.disk, remover: &*system.remover, places: &system.places };
-            let report = run(plan, &tools, &mut log, &progress, &cancel);
+            let report = run(plan, &system.tools(), &mut log, &progress, &cancel);
             let gone: Vec<NodeId> =
                 report.results.iter().filter(|r| r.outcome == Outcome::Removed).map(|r| r.node).collect();
             tree.write().unwrap_or_else(PoisonError::into_inner).remove(&gone);

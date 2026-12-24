@@ -143,6 +143,11 @@ impl Duplicates {
         self.groups.iter().filter(|g| !g.is_folder).map(DuplicateGroup::wasted).sum()
     }
 
+    /// An empty result with the same protected folders.
+    pub fn forget(&self) -> Self {
+        Self { shielded: self.shielded.clone(), ..Default::default() }
+    }
+
     /// Drops copies that were removed or replaced by a rescan, and groups with one copy left.
     pub fn drop_outdated(&mut self, t: &Tree) {
         let gone = |n: NodeId| t.has(n, flag::REMOVED | flag::EXCLUDED);

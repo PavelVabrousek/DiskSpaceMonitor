@@ -7,7 +7,7 @@ use dsm_core::cleanup::Permit;
 use dsm_core::log::{ActionLog, Event, Kind};
 use dsm_core::path::WinPath;
 use dsm_core::platform::*;
-use dsm_core::protect::Places;
+use dsm_core::protect::{Folders, Places};
 use dsm_gui::{App, System};
 use eframe::egui::{Key, Modifiers, Theme, vec2};
 use egui_kittest::Harness;
@@ -33,6 +33,8 @@ struct Disk {
     bin: Mutex<BinInfo>,
     /// Deleting this item fails, as if a program used it.
     in_use: Mutex<Option<String>>,
+    /// Contents depend on this text, which is the path unless given here.
+    contents: Mutex<BTreeMap<String, String>>,
 }
 
 impl Disk {
@@ -50,6 +52,14 @@ impl Disk {
                 break;
             }
             (at, entry) = (parent, None);
+        }
+    }
+
+    /// Files with the same contents.
+    fn twins(&self, size: u64, files: &[(&str, i64)]) {
+        for (path, days) in files {
+            self.file(path, size, *days);
+            self.contents.lock().unwrap().insert((*path).into(), files[0].0.into());
         }
     }
 
@@ -104,6 +114,29 @@ impl Disk {
                 d.file(&format!(r"{folder}\{name} {i:03}.{ext}"), size, (i as i64 * 97) % 2400);
             }
         }
+        let sam = |p: &str| format!(r"C:\Users\Sam\{p}");
+        for (size, files) in [
+            (5 * MB, [("Documents\\Thesis.pdf", 40), ("Desktop\\Thesis (1).pdf", 12), ("Downloads\\Thesis.pdf", 90)]),
+            (
+                3 * MB,
+                [("Music\\Song.flac", 700), ("Desktop\\New folder\\Song.flac", 20), ("Music\\Copy of Song.flac", 3)],
+            ),
+        ] {
+            let paths = files.map(|(p, days)| (sam(p), days));
+            d.twins(size, &paths.each_ref().map(|(p, days)| (p.as_str(), *days)));
+        }
+        for (name, mb) in [("Gate.jpg", 4), ("Bridge.jpg", 2), ("Notes.txt", 1)] {
+            let (a, b) = (sam(&format!("Pictures\\Prague\\{name}")), sam(&format!("Desktop\\Prague backup\\{name}")));
+            d.twins(mb * MB + 7, &[(&a, 400), (&b, 380)]);
+        }
+        for (n, days) in [(1, 9), (2, 9), (3, 0)] {
+            d.file(&sam(&format!(r"AppData\Local\Temp\setup{n}.tmp")), 30 * MB, days);
+        }
+        d.file(&sam(r"AppData\Local\Google\Chrome\User Data\Default\Cache\Cache_Data\f_0001"), 210 * MB, 5);
+        d.file(&sam(r"AppData\Local\Google\Chrome\User Data\Default\Network\Cookies"), MB, 5);
+        d.file(&sam(r"AppData\Local\CrashDumps\editor.dmp"), 85 * MB, 50);
+        d.file(&sam(r"Old project\empty\x"), 0, 5);
+        d.take(&sam(r"Old project\empty\x"));
         d.file(r"C:\hiberfil.sys", 6500 * MB, 1);
         d.file(r"C:\pagefile.sys", 4200 * MB, 1);
         d
@@ -129,6 +162,7 @@ impl DirectoryReader for Disk {
                 allocated: size.unwrap_or(0).next_multiple_of(4096),
                 modified: self.time(*days),
                 file_id: 0,
+                touched: self.time(*days),
             });
         }
         Ok(())
@@ -173,8 +207,37 @@ impl Remover for Disk {
             modified: self.time(days),
             file_id: 0,
             links: 1,
+            touched: self.time(days),
         };
         Ok(Box::new(Held(self, p, facts)))
+    }
+}
+
+struct Open<'a>(&'a Disk, String, u8);
+
+impl OpenContent for Open<'_> {
+    fn facts(&self) -> Result<ContentFacts, SysError> {
+        let missing = SysError { operation: "read", path: self.1.clone(), code: 2 };
+        let (_, size, days) = self.0.find(&self.1).ok_or(missing)?;
+        Ok(ContentFacts { logical: size.unwrap(), modified: self.0.time(days), file_id: 0 })
+    }
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize, SysError> {
+        let n = (self.facts()?.logical.saturating_sub(offset)).min(buf.len() as u64) as usize;
+        buf[..n].fill(self.2);
+        // The path is part of the contents, so other files differ.
+        let id = self.0.contents.lock().unwrap().get(&self.1).cloned().unwrap_or_else(|| self.1.clone());
+        if offset == 0 {
+            buf[..id.len()].copy_from_slice(id.as_bytes());
+        }
+        Ok(n)
+    }
+}
+
+impl ContentReader for Disk {
+    fn open_content(&self, path: &WinPath, _: Guard) -> Result<Box<dyn OpenContent + '_>, SysError> {
+        let o = Open(self, path.to_string(), 7);
+        o.facts()?;
+        Ok(Box::new(o))
     }
 }
 
@@ -237,6 +300,9 @@ impl Shell for FakeShell {
     fn properties(&self, path: &WinPath) -> Result<(), SysError> {
         self.note("properties", path)
     }
+    fn storage_settings(&self) -> Result<(), SysError> {
+        self.note("settings", &WinPath::default())
+    }
     fn pick_folder(&self) -> Option<WinPath> {
         Some(WinPath::from(r"C:\Users\Sam\Videos"))
     }
@@ -268,11 +334,17 @@ impl Test {
             disk: disk.clone(),
             shell: shell.clone(),
             remover: disk.clone(),
+            contents: disk.clone(),
             bin: disk.clone(),
             places: Arc::new(Places {
                 whole: vec![r"C:\Windows".into()],
-                itself: Vec::new(),
                 profiles: Some(r"C:\Users".into()),
+                folders: Folders {
+                    local: Some(r"C:\Users\Sam\AppData\Local".into()),
+                    downloads: Some(r"C:\Users\Sam\Downloads".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
             }),
             log: Some(log.clone()),
         };
@@ -374,7 +446,7 @@ fn views_follow_the_selected_folder() {
 fn type_and_search_filter_the_lists() {
     let mut t = Test::scanned(Theme::Dark);
     t.click(&t.row(".jpg, ").unwrap());
-    assert!(t.row("180 matching files").is_some());
+    assert!(t.row("184 matching files").is_some());
     t.picture("type-dark");
     t.click("Only .jpg \u{d7}");
     assert!(t.row("matching files").is_none());
@@ -570,4 +642,112 @@ fn interrupted_cleanup_is_reported_once() {
     assert!(t.row(r"C:\half").is_some());
     t.click("OK");
     assert!(dsm_core::log::unfinished(&path).unwrap().is_empty());
+}
+
+#[test]
+fn duplicates_keep_one_copy() {
+    for (theme, name) in [(Theme::Light, "light"), (Theme::Dark, "dark")] {
+        let mut t = Test::scanned(theme);
+        t.click("Free up space");
+        t.picture(&format!("reclaim-{name}"));
+        t.click("Search");
+        t.until("the result", |t| t.row("Thesis (1).pdf: 3 copies, 5.0 MB each").is_some());
+        t.click("The newest");
+        t.picture(&format!("duplicates-{name}"));
+        // The copies that go: two of each three, and one of each picture.
+        assert!(t.row("7 copies selected").is_some(), "{:?}", t.row("selected"));
+
+        // Selecting the copy that stays is refused.
+        t.click(r"Select C:\Users\Sam\Desktop\Thesis (1).pdf");
+        assert!(t.row("no other copy would stay").is_some());
+        assert!(t.row("7 copies selected").is_some());
+
+        t.click("Folders (1)");
+        assert!(t.row("Prague backup: 2 copies, 7.0 MB each with 3 files").is_some());
+        t.picture(&format!("duplicate-folders-{name}"));
+        t.click("Files (5)");
+        t.click("Cleanup list (7)");
+        t.until("the review", |t| t.row("Move to Recycle Bin").is_some());
+        t.picture(&format!("duplicates-review-{name}"));
+        t.click("Move to Recycle Bin");
+        t.until("the result", |t| t.row("Moved to the Recycle Bin: 7 items").is_some());
+        t.settle();
+        for (path, stays) in [
+            (r"Desktop\Thesis (1).pdf", true),
+            (r"Documents\Thesis.pdf", false),
+            (r"Downloads\Thesis.pdf", false),
+            (r"Music\Copy of Song.flac", true),
+            (r"Music\Song.flac", false),
+            (r"Desktop\Prague backup\Gate.jpg", true),
+            (r"Pictures\Prague\Gate.jpg", false),
+        ] {
+            assert_eq!(t.disk.find(&format!(r"C:\Users\Sam\{path}")).is_some(), stays, "{path}");
+        }
+        t.click("Close");
+        assert!(t.h.query_by_label("No duplicates of this kind.").is_some());
+    }
+}
+
+#[test]
+fn protected_folder_and_folder_rule() {
+    let mut t = Test::scanned(Theme::Light);
+    // The fake folder dialog always answers with this folder.
+    t.disk.twins(2 * MB, &[(r"C:\Users\Sam\Videos\clip.mp4", 5), (r"C:\Users\Sam\Desktop\clip.mp4", 6)]);
+    t.press(Key::F5);
+    t.click("Free up space");
+    t.click("Search");
+    t.until("the result", |t| t.row("clip.mp4: 2 copies").is_some());
+    t.click("Those in a folder\u{2026}");
+    t.until("the choice", |t| t.row("1 copy selected").is_some());
+    assert!(t.row("5 groups without a copy in that folder").is_some());
+    t.click("Select none");
+    t.click("Protect a folder\u{2026}");
+    t.until("the protection", |t| t.row("C:\\Users\\Sam\\Videos \u{d7}").is_some());
+    t.click(r"Select C:\Users\Sam\Videos\clip.mp4");
+    assert!(t.row("in a folder whose copies you protected").is_some());
+    assert!(t.row("0 copies selected").is_some());
+}
+
+#[test]
+fn known_place_is_cleaned_after_confirmation() {
+    let mut t = Test::scanned(Theme::Light);
+    t.click("Free up space");
+    // Temporary files come first.
+    t.h.query_all_by_label("Clean\u{2026}").next().unwrap().click();
+    t.h.step();
+    t.settle();
+    assert!(t.row("2 files, 60.0 MB").is_some());
+    assert!(t.row("1 file from the last 24 hours").is_some());
+    t.click("Delete permanently\u{2026}");
+    t.picture("place-light");
+    let temp = r"C:\Users\Sam\AppData\Local\Temp";
+    assert!(t.disk.find(&format!(r"{temp}\setup1.tmp")).is_some());
+    t.click("Delete 2 files permanently");
+    t.until("the result", |t| t.row("Deleted permanently: 2 files, 60.0 MB").is_some());
+    t.settle();
+    t.click("Close");
+    assert!(t.disk.find(&format!(r"{temp}\setup1.tmp")).is_none());
+    assert!(t.disk.find(&format!(r"{temp}\setup3.tmp")).is_some());
+    assert!(t.row("Nothing old enough to clean: Your temporary files").is_some());
+}
+
+#[test]
+fn other_finds_go_to_the_cleanup_list() {
+    let mut t = Test::scanned(Theme::Light);
+    t.click("Free up space");
+    // Cards: duplicates has no result yet, so the first "Show" is for old files.
+    t.h.query_all_by_label("Show").nth(1).unwrap().click();
+    t.h.step();
+    t.settle();
+    assert!(t.h.query_by_label("Old installers and archives").is_some());
+    t.click("Select all");
+    t.picture("downloads-light");
+    assert!(t.row("Cleanup list (").is_some());
+    t.click("Select none");
+    assert!(t.h.query_by_label("Cleanup list").is_some());
+    t.click("\u{2039} Back");
+    t.h.query_all_by_label("Show").nth(2).unwrap().click();
+    t.h.step();
+    t.settle();
+    assert!(t.row(r"C:\Users\Sam\Old project").is_some());
 }

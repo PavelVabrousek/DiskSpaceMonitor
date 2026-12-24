@@ -1,5 +1,7 @@
 //! Every text of the interface, in one place for translation.
 
+use crate::reclaim::Kind;
+use dsm_core::cleanup::known::{Known, Risk};
 use dsm_core::cleanup::{Figures, Method};
 use dsm_core::export::format_size;
 use dsm_core::stats::Category;
@@ -112,6 +114,183 @@ pub const UNFINISHED_TEXT: &str =
     "The app closed while it worked on these items. Please check whether they still exist:";
 pub const UNDERSTOOD: &str = "OK";
 
+pub const RECLAIM: &str = "Free up space";
+pub const RECLAIM_HINT: &str = "Nothing is selected for you, and nothing is removed without a review.";
+pub const EXPLORE: &str = "Explore";
+pub const IN_THIS_SCAN: &str = "In this scan";
+pub const ON_THIS_COMPUTER: &str = "On this computer";
+pub const SAFE: &str = "Safe";
+pub const REVIEW: &str = "Review";
+pub const ADVANCED: &str = "Advanced";
+pub const SHOW: &str = "Show";
+pub const SEARCH: &str = "Search";
+pub const SEARCH_AGAIN: &str = "Search again";
+pub const NONE: &str = "Nothing found";
+pub const EMPTY: &str = "Empty";
+pub const CLEAN: &str = "Clean\u{2026}";
+pub const MEASURING: &str = "Looking at temporary files and caches\u{2026}";
+pub const DUPLICATE: &str = "duplicate";
+pub const DUPLICATES: &str = "Duplicates";
+pub const DUPLICATES_ABOUT: &str =
+    "Files and folders with exactly the same contents. The files are read completely, which can take a while.";
+pub const MIN_SIZES: [(&str, u64); 5] = [
+    ("All files", 1),
+    ("Over 100 KB", 100 << 10),
+    ("Over 1 MB", 1 << 20),
+    ("Over 10 MB", 10 << 20),
+    ("Over 100 MB", 100 << 20),
+];
+pub const APP_DATA: &str = "Also program data";
+pub const APP_DATA_HINT: &str =
+    "Programs often need every copy of their own files. Windows and Program Files are never searched.";
+/// What counts as a large old file.
+pub const LARGE: u64 = 100 << 20;
+pub const BIN_ABOUT: &str = "Files you deleted. They use space until the Recycle Bin is emptied.";
+pub const OPEN_BIN: &str = "Look inside\u{2026}";
+pub const UPDATES: &str = "Windows updates and components";
+pub const UPDATES_ABOUT: &str = "Old versions of Windows files must be removed by Windows itself. Its settings show how much \
+     space they take under \"Temporary files\".";
+pub const OPEN_SETTINGS: &str = "Open Windows settings";
+pub const BACK: &str = "\u{2039} Back";
+pub const FOLDERS_TAB: &str = "Folders";
+pub const KEEP: &str = "Keep in each group:";
+pub const KEEP_NEWEST: &str = "The newest";
+pub const KEEP_OLDEST: &str = "The oldest";
+pub const KEEP_IN: &str = "Those in a folder\u{2026}";
+pub const KEEP_IN_HINT: &str =
+    "Copies in the folder stay, all others are selected. Groups without a copy there do not change.";
+pub const CHOOSE_NONE: &str = "Select none";
+pub const ADD_ALL: &str = "Select all";
+pub const PROTECT: &str = "Protect a folder\u{2026}";
+pub const PROTECT_HINT: &str = "Copies in a protected folder are never selected.";
+pub const UNPROTECT: &str = "Click to end the protection";
+pub const FORGET: &str = "Clear results";
+pub const FORGET_HINT: &str = "Forgets the groups and takes their copies off the cleanup list";
+pub const LAST_COPY_HINT: &str = "One copy in each group always stays.";
+pub const NO_DUPLICATES: &str = "No duplicates of this kind.";
+pub const GOES: &str = "in cleanup list";
+pub const STAYS: &str = "stays";
+pub const IS_PROTECTED: &str = "protected";
+pub const FOLDER_LISTED: &str = "folder in cleanup list";
+pub const NEEDS_ADMIN: &str = "Some folders can only be read by an administrator, so they are left out.";
+pub const STOPPED: &str = "Stopped before everything was done.";
+
+pub fn risk_hint(r: Risk) -> &'static str {
+    match r {
+        Risk::Safe => "Programs create these files again when they need them.",
+        Risk::Review => "Look at the list before you remove anything.",
+        Risk::Advanced => "Only if you know what these files are for.",
+    }
+}
+pub fn kind(k: Kind) -> (&'static str, &'static str) {
+    match k {
+        Kind::OldFiles => (
+            "Large files you have not changed",
+            "Files over 100 MB. You may still use them: Windows does not reliably record when a file was last opened.",
+        ),
+        Kind::Downloads => (
+            "Old installers and archives",
+            "Setup programs and archives in your Downloads folder that are more than 30 days old.",
+        ),
+        Kind::EmptyFolders => {
+            ("Empty folders", "Folders without a single file. Removing them tidies up but frees no space.")
+        }
+    }
+}
+/// Name and explanation of a known place.
+pub fn known(k: Known) -> (&'static str, &'static str) {
+    const BROWSER: &str = "Copies of web pages and images. Cookies, passwords and history are not touched. Pages load a \
+         little slower the first time.";
+    match k {
+        Known::UserTemp => {
+            ("Your temporary files", "Files programs left behind. Anything from the last 24 hours stays.")
+        }
+        Known::WindowsTemp => ("Temporary files of Windows", "Files services and installers left behind."),
+        Known::Thumbnails => ("Thumbnails", "Small previews for Explorer, which makes them again when needed."),
+        Known::CrashDumps => {
+            ("Crash dumps", "Memory contents of crashed programs. Keep them if somebody still looks into a crash.")
+        }
+        Known::ErrorReports => ("Error reports", "Reports Windows collected about problems with programs."),
+        Known::Chrome => ("Chrome cache", BROWSER),
+        Known::Edge => ("Edge cache", BROWSER),
+        Known::Brave => ("Brave cache", BROWSER),
+        Known::Firefox => ("Firefox cache", BROWSER),
+        Known::Npm => ("npm cache", "Downloaded JavaScript packages. npm downloads them again when needed."),
+        Known::Pip => ("pip cache", "Downloaded Python packages. pip downloads them again when needed."),
+        Known::NuGetDownloads => ("NuGet download cache", "Answers of package servers. NuGet asks again when needed."),
+        Known::CargoDownloads => {
+            ("Cargo download cache", "Downloaded Rust packages. Cargo downloads them again when needed.")
+        }
+        Known::CargoSources => {
+            ("Cargo package sources", "Unpacked Rust packages. The next build unpacks or downloads them again.")
+        }
+        Known::NuGetPackages => (
+            "NuGet packages",
+            "Packages your .NET projects use directly. Projects do not build until they are downloaded again, which \
+             fails for packages that are no longer offered.",
+        ),
+    }
+}
+pub fn nothing_to_clean(names: &str) -> String {
+    format!("Nothing old enough to clean: {names}")
+}
+pub fn folders(n: u64) -> String {
+    if n == 1 { "1 folder".into() } else { format!("{} folders", thousands(n)) }
+}
+pub fn groups(n: usize) -> String {
+    if n == 1 { "in 1 group".into() } else { format!("in {} groups", thousands(n as u64)) }
+}
+pub fn comparing(full: bool, done: &str, all: &str) -> String {
+    let what = if full { "Reading complete files" } else { "Comparing first and last blocks" };
+    format!("{what}: {done} of {all}")
+}
+pub fn protected_folder(path: &str) -> String {
+    format!("{path} \u{d7}")
+}
+pub fn chosen(n: usize, size: &str) -> String {
+    format!("{} selected, {size}.", if n == 1 { "1 copy".into() } else { format!("{} copies", thousands(n as u64)) })
+}
+pub fn not_compared(n: usize) -> String {
+    format!("{} could not be compared", files(n as u64))
+}
+pub fn copies(n: usize, size: &str, files_inside: Option<u64>) -> String {
+    let inside = files_inside.map_or(String::new(), |f| format!(" with {}", files(f)));
+    format!("{n} copies, {size} each{inside}")
+}
+pub fn can_free(size: &str) -> String {
+    format!("{size} can be freed")
+}
+pub fn keeps(path: &str) -> String {
+    format!("This copy stays: {path}")
+}
+pub fn select(path: &str) -> String {
+    format!("Select {path}")
+}
+pub fn no_copy_there(n: usize) -> String {
+    format!(
+        "{} without a copy in that folder did not change",
+        if n == 1 { "1 group".into() } else { format!("{n} groups") }
+    )
+}
+pub fn recent(n: u64) -> String {
+    format!("{} from the last 24 hours, or next to newer ones, will stay.", files(n))
+}
+pub fn confirm_place(n: &str, size: &str) -> String {
+    format!("Permanently delete {n} ({size})? They do not go to the Recycle Bin, and this cannot be undone.")
+}
+pub fn delete_files(n: &str) -> String {
+    format!("Delete {n} permanently")
+}
+pub fn deleting(done: u64, all: u64) -> String {
+    format!("Deleting permanently: {} of {}", thousands(done), files(all))
+}
+pub fn deleted(n: &str, size: &str) -> String {
+    format!("Deleted permanently: {n}, {size}")
+}
+pub fn files_stayed(n: usize) -> String {
+    format!("{} stayed:", items(n as u64))
+}
+
 pub const LINK: &str = "link, not entered";
 pub const CLOUD_ONLY: &str = "online only";
 pub const EXCLUDED: &str = "excluded";
@@ -191,7 +370,7 @@ pub fn files(n: u64) -> String {
     if n == 1 { "1 file".into() } else { format!("{} files", thousands(n)) }
 }
 
-fn items(n: u64) -> String {
+pub fn items(n: u64) -> String {
     if n == 1 { "1 item".into() } else { format!("{} items", thousands(n)) }
 }
 pub fn cleanup_button(n: usize) -> String {

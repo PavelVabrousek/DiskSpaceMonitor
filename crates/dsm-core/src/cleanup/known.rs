@@ -210,6 +210,11 @@ impl Measured {
         self.areas.iter().flat_map(|a| &a.items).filter(|f| !f.expected.is_dir).map(|f| &f.path)
     }
 
+    /// The folders that hold something to delete.
+    pub fn roots(&self) -> impl Iterator<Item = &WinPath> {
+        self.areas.iter().map(|a| &a.root)
+    }
+
     pub fn figures(&self) -> Figures {
         let n = usize::from(self.files > 0);
         Figures { items: n, files: self.files, allocated: self.allocated, freed: self.allocated }
