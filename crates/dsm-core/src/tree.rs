@@ -347,6 +347,13 @@ impl Tree {
         groups
     }
 
+    /// Threads finish in a different order every time; reports should not.
+    pub(crate) fn sort_skipped(&mut self) {
+        let mut list = std::mem::take(&mut self.skipped);
+        list.sort_by_cached_key(|(n, _)| self.path(*n));
+        self.skipped = list;
+    }
+
     /// Replaces the contents of `folder` with those of the first root in `new`.
     pub(crate) fn replace_folder(&mut self, folder: NodeId, new: &Self) -> Result<(), TooLarge> {
         let old: Vec<NodeId> = self.descendants(folder).collect();

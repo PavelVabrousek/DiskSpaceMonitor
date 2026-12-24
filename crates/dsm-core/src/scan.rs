@@ -187,6 +187,7 @@ pub fn rescan(
     if !summary.cancelled {
         write(tree).replace_folder(folder, &read(&part))?;
         summary.unconfirmed_sizes = confirm_sizes(platform, tree, cancel, options, Some(folder))?;
+        write(tree).sort_skipped();
         summary.elapsed = start.elapsed();
     }
     progress.phase.store(2, Relaxed);
@@ -204,6 +205,7 @@ fn run(
     walk(platform, tree, progress, cancel, options)?;
     progress.phase.store(1, Relaxed);
     let unconfirmed_sizes = confirm_sizes(platform, tree, cancel, options, None)?;
+    write(tree).sort_skipped();
     // Free space may have changed during the scan; compare with the newest figures.
     let roots: Vec<WinPath> = read(tree).roots().map(|(_, r)| r.path.clone()).collect();
     for (i, p) in roots.iter().enumerate() {

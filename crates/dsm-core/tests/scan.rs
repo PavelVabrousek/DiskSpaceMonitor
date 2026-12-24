@@ -283,8 +283,7 @@ fn unreadable_and_crashing_folders_do_not_stop_the_scan() {
     let t = r.tree.read().unwrap();
     check_totals(&t);
     assert_eq!((t.totals(NodeId::TOP).logical, t.totals(NodeId::TOP).unread), (7, 2));
-    let mut skipped: Vec<_> = t.skipped().iter().map(|(n, e)| (t.path(*n).to_string(), e.code)).collect();
-    skipped.sort();
+    let skipped: Vec<_> = t.skipped().iter().map(|(n, e)| (t.path(*n).to_string(), e.code)).collect();
     assert_eq!(skipped, [(r"C:\crash".into(), 0), (r"C:\secret".into(), 5)]);
 }
 
