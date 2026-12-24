@@ -15,6 +15,7 @@ struct Item {
     tag: u32,
     size: u64,
     entry_size: Option<u64>, // what the folder entry claims, if it is out of date
+    no_space: bool,          // the folder entry says that nothing is allocated
     id: u128,
 }
 
@@ -73,7 +74,7 @@ impl DirectoryReader for FakeDisk {
                     attributes: i.attributes,
                     reparse_tag: i.tag,
                     logical: size,
-                    allocated: allocated(size),
+                    allocated: if i.no_space { 0 } else { allocated(size) },
                     modified: 1,
                     file_id: i.id,
                 });
@@ -249,6 +250,18 @@ fn cloud_only_files_are_never_opened() {
     d.put(r"C:\c", Item { attributes: a, size: 50, id: 1, ..Default::default() });
     d.put(r"C:\s", Item { attributes: ATTR_SPARSE, size: 50, id: 2, ..Default::default() });
     assert_eq!(*scan(d).disk.probed.lock().unwrap(), [r"C:\s"]);
+}
+
+#[test]
+fn files_that_claim_to_use_no_space_are_checked() {
+    let d = FakeDisk::new();
+    d.put(r"C:\hidden", Item { size: 9000, no_space: true, id: 1, ..Default::default() });
+    d.put(r"C:\tiny", Item { size: 500, no_space: true, id: 2, ..Default::default() });
+    let r = scan(d);
+    assert_eq!(*r.disk.probed.lock().unwrap(), [r"C:\hidden"]);
+    let t = r.tree.read().unwrap();
+    check_totals(&t);
+    assert_eq!(t.totals(NodeId::TOP).allocated, 12288);
 }
 
 #[test]

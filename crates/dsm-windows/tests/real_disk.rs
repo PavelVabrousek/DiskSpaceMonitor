@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
-use windows::Win32::Storage::FileSystem::GetCompressedFileSizeW;
-use windows::core::PCWSTR;
+use windows::Win32::Storage::FileSystem::{GetCompressedFileSizeW, GetDiskFreeSpaceW};
+use windows::core::{PCWSTR, w};
 
 /// A new folder below the temp folder. Tests create and delete only inside it.
 struct TestSandbox(PathBuf);
@@ -83,8 +83,16 @@ fn run(program: &str, args: &[&str]) {
     assert!(o.status.success(), "{program} {args:?}: {}", String::from_utf8_lossy(&o.stdout));
 }
 
-/// Allocated size from a different Windows function than the scanner uses.
-fn allocated(p: &Path) -> u64 {
+/// Space of an ordinary file: whole clusters.
+fn clusters(p: &Path) -> u64 {
+    let (mut sectors, mut bytes) = (0, 0);
+    // SAFETY: the path is a valid text, and both values are writable.
+    unsafe { GetDiskFreeSpaceW(w!("C:\\"), Some(&mut sectors), Some(&mut bytes), None, None) }.unwrap();
+    fs::metadata(p).unwrap().len().next_multiple_of(u64::from(sectors * bytes))
+}
+
+/// Space of a sparse or compressed file, from a different function than the scanner uses.
+fn compressed(p: &Path) -> u64 {
     let w: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
     let mut high = 0u32;
     // SAFETY: `w` ends with NUL and `high` is writable.
@@ -129,9 +137,9 @@ fn totals_match_exactly() {
     assert_eq!(got.logical, logical);
     for f in &files {
         let n = t.descendants(NodeId::TOP).find(|n| t.path(*n) == wide(Path::new(&plain_os(f)))).unwrap();
-        assert_eq!(t.size(n, SizeMode::Allocated), allocated(f), "{}", f.display());
+        assert_eq!(t.size(n, SizeMode::Allocated), clusters(f), "{}", f.display());
     }
-    assert_eq!(got.allocated, files.iter().map(|f| allocated(f)).sum::<u64>());
+    assert_eq!(got.allocated, files.iter().map(|f| clusters(f)).sum::<u64>());
     assert_eq!(got.files, files.len() as u64 + 2);
     // The starting folder, one, two, links and three long ones. The junction is not a folder.
     assert_eq!(got.folders, 7);
@@ -195,13 +203,10 @@ fn sparse_and_compressed_files_show_their_real_size() {
     let t = tree.read().unwrap();
     for (name, path) in [("sparse", &sparse), ("packed", &packed), ("system-packed", &system)] {
         let n = find(&t, name);
-        let (l, a, want) = (t.size(n, SizeMode::Logical), t.size(n, SizeMode::Allocated), allocated(path));
+        let (l, a, want) = (t.size(n, SizeMode::Logical), t.size(n, SizeMode::Allocated), compressed(path));
         println!("{name}: logical {l}, allocated {a}, expected {want}, attributes {:#x}", t.attributes(n));
-    }
-    for (name, path) in [("sparse", &sparse), ("packed", &packed), ("system-packed", &system)] {
-        let n = find(&t, name);
-        assert_eq!(t.size(n, SizeMode::Allocated), allocated(path), "{name}");
-        assert!(t.size(n, SizeMode::Allocated) < 500_000, "{name}");
+        assert_eq!(a, want, "{name}");
+        assert!(want > 0 && a < 500_000, "{name}");
     }
 }
 

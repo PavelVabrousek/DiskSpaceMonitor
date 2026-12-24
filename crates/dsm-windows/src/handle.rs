@@ -1,7 +1,7 @@
 //! Opening files and folders without reading their contents.
 
 use dsm_core::path::WinPath;
-use dsm_core::platform::{ATTR_COMPRESSED, ATTR_SPARSE, FileFacts, SysError};
+use dsm_core::platform::{ATTR_COMPRESSED, ATTR_SPARSE, FileFacts, SMALLEST_HIDDEN, SysError};
 use std::mem::size_of;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Storage::FileSystem::*;
@@ -88,7 +88,10 @@ pub fn probe(path: &WinPath) -> Result<FileFacts, SysError> {
     // SAFETY: as above.
     let basic: FILE_BASIC_INFO = unsafe { h.info(FileBasicInfo) }.map_err(fail)?;
     let mut allocated = std.AllocationSize;
-    if basic.FileAttributes & (ATTR_SPARSE | ATTR_COMPRESSED) != 0 {
+    // Files that Windows compressed for itself ("CompactOS") look normal but claim to use no
+    // space at all. Tiny files are different: their contents are stored inside the file table.
+    let hidden = allocated == 0 && std.EndOfFile >= SMALLEST_HIDDEN as i64;
+    if hidden || basic.FileAttributes & (ATTR_SPARSE | ATTR_COMPRESSED) != 0 {
         // SAFETY: as above.
         let c: FILE_COMPRESSION_INFO = unsafe { h.info(FileCompressionInfo) }.map_err(fail)?;
         allocated = c.CompressedFileSize;

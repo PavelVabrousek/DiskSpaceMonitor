@@ -13,6 +13,10 @@ pub const ATTR_OFFLINE: u32 = 0x1000;
 pub const ATTR_RECALL_ON_OPEN: u32 = 0x0004_0000;
 pub const ATTR_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
 
+/// A file of at least this size that claims to use no space is checked again. Contents of
+/// smaller files can be stored inside the file table, where they really need no extra space.
+pub const SMALLEST_HIDDEN: u64 = 4096;
+
 /// Set in the reparse tag of items that stand for another place: junctions, symbolic links
 /// and mount points. Cloud placeholders and compressed system files do not have it.
 const TAG_NAME_SURROGATE: u32 = 0x2000_0000;

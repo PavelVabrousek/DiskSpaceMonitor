@@ -6,7 +6,7 @@
 use crate::exclude::Exclusions;
 use crate::path::WinPath;
 use crate::platform::*;
-use crate::tree::{LinkGroup, NodeId, TooLarge, Tree, flag};
+use crate::tree::{LinkGroup, NodeId, SizeMode, TooLarge, Tree, flag};
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -408,7 +408,8 @@ fn collect(
 }
 
 /// Counts hard links once, and reads sizes again where folder entries can be wrong: files
-/// with several names, and sparse or compressed files. Returns how many could not be read.
+/// with several names, and sparse or compressed files, including those that only show by
+/// claiming to use no space. Returns how many could not be read.
 fn confirm_sizes(
     platform: &dyn ScanPlatform,
     tree: &RwLock<Tree>,
@@ -425,7 +426,8 @@ fn confirm_sizes(
         work.append(&mut t.count_links_once());
         let special = |n: NodeId| {
             !t.has(n, flag::DIR | flag::LINK | flag::CLOUD_ONLY | flag::EXCLUDED | flag::REMOVED | flag::HARD_LINK)
-                && t.attributes(n) & (ATTR_SPARSE | ATTR_COMPRESSED) != 0
+                && (t.attributes(n) & (ATTR_SPARSE | ATTR_COMPRESSED) != 0
+                    || t.size(n, SizeMode::Allocated) == 0 && t.size(n, SizeMode::Logical) >= SMALLEST_HIDDEN)
         };
         let single = |n: NodeId| LinkGroup { names: vec![n] };
         work.extend(t.descendants(only_below.unwrap_or(NodeId::TOP)).filter(|n| special(*n)).map(single));
