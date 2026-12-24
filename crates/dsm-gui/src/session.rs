@@ -4,6 +4,7 @@ use crate::cleaning::{Cleaning, Stage};
 use crate::reclaim::{Reclaim, now};
 use crate::text;
 use crate::worker::*;
+use dsm_core::cleanup::backup::{BackupOutcome, BackupReport};
 use dsm_core::cleanup::{CleanupReport, Outcome};
 use dsm_core::exclude::Exclusions;
 use dsm_core::export::{format_size, format_time};
@@ -448,10 +449,43 @@ impl Session {
         self.after_change();
     }
 
+    /// Shows the result of a backup that removed its originals.
+    pub fn backed_up(&mut self, report: &BackupReport) {
+        let gone = |o: &BackupOutcome| *o == BackupOutcome::Moved;
+        let partly = |o: &BackupOutcome| matches!(o, BackupOutcome::Partly(_));
+        if !report.results.iter().any(|r| gone(&r.outcome) || partly(&r.outcome)) {
+            return;
+        }
+        let (removed, again) = {
+            let t = self.read();
+            let nodes = |which: &dyn Fn(&BackupOutcome) -> bool| -> Vec<NodeId> {
+                let paths = report.results.iter().filter(|r| which(&r.outcome));
+                paths.filter_map(|r| dsm_core::finds::find(&t, &r.path)).collect()
+            };
+            (nodes(&gone), nodes(&partly))
+        };
+        self.to_rescan.extend(again);
+        if self.job.is_none() {
+            self.tree.write().unwrap_or_else(PoisonError::into_inner).remove(&removed);
+        }
+        self.cleaning.changed();
+        self.leave_removed();
+        self.drive_outdated = true;
+        self.after_change();
+    }
+
     /// Reads folders again after a known place was cleaned.
     pub fn changed_outside(&mut self, folders: &[WinPath]) {
         let t = self.tree.read().unwrap_or_else(PoisonError::into_inner);
-        self.to_rescan.extend(folders.iter().filter_map(|f| dsm_core::finds::find(&t, f)));
+        for f in folders {
+            // A folder that is new itself shows up in the one around it.
+            let mut around = std::iter::successors(Some(f.clone()), WinPath::parent);
+            if let Some(n) = around.find_map(|p| dsm_core::finds::find(&t, &p))
+                && !self.to_rescan.contains(&n)
+            {
+                self.to_rescan.push(n);
+            }
+        }
         self.drive_outdated = true;
     }
 

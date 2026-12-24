@@ -11,6 +11,8 @@ pub const ATTR_SPARSE: u32 = 0x200;
 pub const ATTR_REPARSE: u32 = 0x400;
 pub const ATTR_COMPRESSED: u32 = 0x800;
 pub const ATTR_OFFLINE: u32 = 0x1000;
+/// Encrypted by Windows for one user (EFS).
+pub const ATTR_ENCRYPTED: u32 = 0x4000;
 pub const ATTR_RECALL_ON_OPEN: u32 = 0x0004_0000;
 pub const ATTR_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
 
@@ -126,6 +128,9 @@ pub trait OpenContent {
     fn facts(&self) -> Result<ContentFacts, SysError>;
     /// Returns 0 at the end of the file.
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize, SysError>;
+    /// True if the file has further data streams that a copy of its contents would lose.
+    /// Marks that Windows and browsers add to downloads do not count.
+    fn has_extra_data(&self) -> Result<bool, SysError>;
 }
 
 /// Reads contents. Refuses links, folders and files that are only online.
@@ -171,11 +176,29 @@ pub struct VolumeInfo {
     pub seek_penalty: Option<bool>,
     /// Size of the NTFS file table, if Windows tells without administrator rights.
     pub file_table: Option<u64>,
+    /// Files use space in steps of this size. Zero if unknown.
+    pub cluster: u64,
+    /// Number of the physical disk, if the volume is on exactly one.
+    pub disk: Option<u32>,
+    /// Connected from outside, such as a USB drive or a memory card. Windows calls many of
+    /// these "fixed".
+    pub external: bool,
 }
 
 impl VolumeInfo {
     pub fn used(&self) -> u64 {
         self.total.saturating_sub(self.free)
+    }
+
+    /// The largest file the file system can hold, if it has a limit that matters.
+    pub fn largest_file(&self) -> Option<u64> {
+        let fat = ["FAT32", "FAT", "FAT16"].iter().any(|n| n.eq_ignore_ascii_case(&self.file_system));
+        fat.then_some(u64::from(u32::MAX))
+    }
+
+    /// True if both are certainly on the same physical disk.
+    pub fn shares_disk_with(&self, other: &Self) -> bool {
+        self.root.eq_ignore_ascii_case(&other.root) || (self.disk.is_some() && self.disk == other.disk)
     }
 
     /// File IDs identify a file reliably only on these file systems.
@@ -215,6 +238,59 @@ pub struct ItemFacts {
     pub links: u32,
     /// As in [`RawEntry::touched`].
     pub touched: i64,
+    pub created: i64,
+}
+
+impl ItemFacts {
+    pub fn stamp(&self) -> Stamp {
+        Stamp { created: self.created, modified: self.modified, attributes: self.attributes & Stamp::KEPT }
+    }
+}
+
+/// What a copy takes over from the original besides its contents.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stamp {
+    pub created: i64,
+    pub modified: i64,
+    pub attributes: u32,
+}
+
+impl Stamp {
+    /// Read-only, hidden, system and archive.
+    pub const KEPT: u32 = 0x1 | 0x2 | 0x4 | 0x20;
+}
+
+/// A new file under a temporary name. Dropping it without `finish` deletes it.
+pub trait NewFile<'a> {
+    fn write(&mut self, data: &[u8]) -> Result<(), SysError>;
+    /// Returns once everything is on the drive, and opens the file again to check it.
+    fn finish(self: Box<Self>) -> Result<Box<dyn WrittenFile + 'a>, SysError>;
+}
+
+/// A complete new file, still under its temporary name. Reading gets the data from the drive
+/// and not from memory. Dropping it deletes it, unless `keep_as` succeeded.
+pub trait WrittenFile: OpenContent {
+    /// Gives the file its final name. Fails with [`is_taken`] if that name exists.
+    fn keep_as(&mut self, path: &WinPath, stamp: &Stamp) -> Result<(), SysError>;
+}
+
+/// True if a file could not get its name because an item with that name exists.
+pub fn is_taken(e: &SysError) -> bool {
+    matches!(e.code, 80 | 183)
+}
+
+/// Writes backups and restored files. Nothing here can replace or delete a file that was
+/// there before, except an unfinished temporary file.
+pub trait Writer: Send + Sync {
+    /// Returns false if the folder exists already.
+    fn create_folder(&self, path: &WinPath) -> Result<bool, SysError>;
+    /// Starts a temporary file. One left there by an interrupted copy is replaced.
+    fn create_part<'a>(&'a self, path: &WinPath) -> Result<Box<dyn NewFile<'a> + 'a>, SysError>;
+    fn stamp_folder(&self, path: &WinPath, stamp: &Stamp) -> Result<(), SysError>;
+    /// Adds to the end of a file, creates it if needed, and returns once it is on the drive.
+    fn append(&self, path: &WinPath, data: &[u8]) -> Result<(), SysError>;
+    /// Opens an existing file so that reading gets the data from the drive and not from memory.
+    fn open_direct(&self, path: &WinPath) -> Result<Box<dyn OpenContent + '_>, SysError>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -2,7 +2,7 @@
 
 A local Windows app, written in Rust, that shows which folders and file types use the space on a disk and helps to reclaim it safely. It makes no network requests.
 
-**Status:** milestone 4 of 7. The window shows what uses the space, finds duplicates and other things that can go, and removes what you choose after a review. Backing up to another drive comes later.
+**Status:** milestone 5 of 7. The window shows what uses the space, finds duplicates and other things that can go, and removes what you choose after a review, on request with a checked backup on another drive.
 
 ## Use the window
 
@@ -20,7 +20,7 @@ Nothing is removed until you collect items, review them and confirm.
 
 1. Right-click an item and choose "Add to cleanup list", or select it and press Delete.
 2. Open the cleanup list. The app compares every item with the disk and shows what it will not touch, and why.
-3. Move the rest to the Recycle Bin. Permanent deletion is separate and asks again.
+3. Move the rest to the Recycle Bin, or back it up to another drive first. Permanent deletion is separate and asks again.
 
 What the app guarantees:
 
@@ -39,6 +39,20 @@ The page "Free up space" shows cards with a risk label. Nothing is selected in a
 - **Known places** are temporary files, thumbnails, crash dumps, browser caches and the caches of npm, pip, Cargo and NuGet. These files are deleted permanently, after a confirmation. Files that are in use or changed in the last 24 hours stay, and a browser must be closed first. These places are the only exception inside the Windows folder: `Temp` and crash dumps.
 - **Also shown:** large files you have not changed for a long time, old installers and archives in Downloads, and empty folders.
 - For old Windows updates, the app opens the Windows settings, because only Windows can remove them safely.
+
+## Back up, then remove
+
+Choose "Back up…" in the cleanup list, and pick a drive or a folder. External drives come first.
+
+- Before it starts, the app checks the free space and the 4 GB limit of FAT32. It refuses a folder inside the originals, and warns if the copies would be on the same disk.
+- Every file is copied to a temporary name, read back from the drive without the cache, and compared with the original through a BLAKE3 hash. It gets its real name only if both are the same.
+- An original is removed only after every file of its item passed this check. It goes to the Recycle Bin, unless you choose to keep it or to delete it permanently.
+- Copies go into a new folder such as `DiskSpaceMonitor backup 2026-12-24`, with the folder structure, dates and the attributes read-only and hidden. They are ordinary files that you can open without this app. Existing files are never replaced; a second file of the same name gets a number.
+- `manifest.jsonl` in that folder lists the original path, size, date and hash of every file.
+- If you stop, or the drive is full or unplugged, everything that was not checked stays where it is. Open the backup under "Backups" to continue. Copies from before the interruption are read and compared again.
+- "Backups" also restores all or some items, to their original places or into a folder. Every restored file is checked against the manifest and read back too.
+
+A backup does not include access rights, links, or additional data streams of a file. Items with links or such streams are copied, but their originals stay. Files that Windows encrypts for you (EFS) are stored without that encryption, and the app says so before it starts.
 
 ## Use the command line
 
@@ -79,4 +93,4 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo build --release -p dsm-cli -p dsm-gui
 ```
 
-The tests of `dsm-windows` run on Windows only and work inside a temporary folder they create. The cleanup tests leave a few small files in the Recycle Bin. On other systems, `cargo test` covers the core and the window with a simulated disk. Set `DSM_SCREENSHOTS` to a folder to keep pictures of the window from the tests.
+The tests of `dsm-windows` run on Windows only and work inside a temporary folder they create. They remove, back up and restore real files there, and on GitHub also on a small virtual FAT32 drive. The cleanup tests leave a few small files in the Recycle Bin. On other systems, `cargo test` covers the core and the window with a simulated disk. Set `DSM_SCREENSHOTS` to a folder to keep pictures of the window from the tests.

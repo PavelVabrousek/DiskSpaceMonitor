@@ -117,6 +117,9 @@ impl VolumeProvider for FakeDisk {
                 serial: u64::from(p.as_bytes()[0]),
                 seek_penalty: Some(false),
                 file_table: Some(4096),
+                cluster: 4096,
+                disk: None,
+                external: false,
             },
         })
     }

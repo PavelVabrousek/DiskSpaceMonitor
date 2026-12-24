@@ -34,20 +34,12 @@ pub fn hold(path: &WinPath, purpose: Purpose) -> Result<Held, SysError> {
     };
     let handle = Handle::open_shared(&verbatim(path), access, share, flags).map_err(fail)?;
     let facts = facts(&handle, path)?;
-    let parent = (purpose == Purpose::Recycle).then(|| parent(&facts.real_path)).flatten().and_then(|p| {
+    let parent = (purpose == Purpose::Recycle).then(|| facts.real_path.parent()).flatten().and_then(|p| {
         let share = FILE_SHARE_READ | FILE_SHARE_WRITE;
         // Without this the item is still protected itself, so a refusal is not an error.
         Handle::open_shared(&verbatim(&p), FILE_LIST_DIRECTORY.0, share, flags).ok()
     });
     Ok(Held { handle, path: path.clone(), facts, _parent: parent })
-}
-
-fn parent(path: &WinPath) -> Option<WinPath> {
-    let b = path.as_bytes();
-    let at = b.iter().rposition(|c| *c == b'\\')?;
-    // `C:\` keeps its separator.
-    let end = if at == 2 && b.get(1) == Some(&b':') { 3 } else { at };
-    Some(WinPath::from_bytes(b[..end].to_vec()))
 }
 
 fn facts(h: &Handle, path: &WinPath) -> Result<ItemFacts, SysError> {
@@ -56,19 +48,19 @@ fn facts(h: &Handle, path: &WinPath) -> Result<ItemFacts, SysError> {
     let std: FILE_STANDARD_INFO = unsafe { h.info(FileStandardInfo) }.map_err(fail)?;
     // SAFETY: as above.
     let basic: FILE_BASIC_INFO = unsafe { h.info(FileBasicInfo) }.map_err(fail)?;
-    // SAFETY: as above.
-    let tag: FILE_ATTRIBUTE_TAG_INFO = unsafe { h.info(FileAttributeTagInfo) }.map_err(fail)?;
+    let (attributes, reparse_tag) = h.kind().map_err(fail)?;
     // Not every file system has IDs. The other facts are compared in any case.
     // SAFETY: as above.
     let id: FILE_ID_INFO = unsafe { h.info(FileIdInfo) }.unwrap_or_default();
     Ok(ItemFacts {
         real_path: h.real_path().map_err(fail)?,
-        attributes: basic.FileAttributes,
-        reparse_tag: tag.ReparseTag,
+        attributes,
+        reparse_tag,
         logical: u64::try_from(std.EndOfFile).unwrap_or(0),
         modified: basic.LastWriteTime,
         file_id: u128::from_le_bytes(id.FileId.Identifier),
         links: std.NumberOfLinks,
+        created: basic.CreationTime,
         touched: basic.CreationTime.max(basic.LastWriteTime).max(basic.ChangeTime),
     })
 }
@@ -221,6 +213,17 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
 }
 
 fn recycle(path: &WinPath) -> Result<(), RecycleError> {
+    /// `COPYENGINE_E_ACCESS_DENIED_SRC`
+    const DENIED: u32 = 0x8027_0021;
+    match recycle_with(path, FOF_NOERRORUI) {
+        // Windows gives this answer for every folder with a read-only file inside, but only if
+        // it may not show errors. If there is a real problem, Windows now tells the user.
+        Err(RecycleError::System(e)) if e.code == DENIED => recycle_with(path, FILEOPERATION_FLAGS(0)),
+        r => r,
+    }
+}
+
+fn recycle_with(path: &WinPath, quiet: FILEOPERATION_FLAGS) -> Result<(), RecycleError> {
     const NAME: &str = "move to Recycle Bin";
     let p = text(path);
     let done = on_shell_thread(|| {
@@ -234,7 +237,7 @@ fn recycle(path: &WinPath) -> Result<(), RecycleError> {
                 op.SetOperationFlags(
                     FOF_NOCONFIRMATION
                         | FOF_SILENT
-                        | FOF_NOERRORUI
+                        | quiet
                         | FOF_WANTNUKEWARNING
                         | FOF_NO_CONNECTED_ELEMENTS
                         | FOFX_RECYCLEONDELETE
@@ -288,16 +291,4 @@ pub fn empty_bin(root: &str, _: &Permit) -> Result<(), SysError> {
     on_shell_thread(|| unsafe { SHEmptyRecycleBinW(None, PCWSTR(p.as_ptr()), flags) })
         .ok_or_else(|| fail(0))?
         .map_err(|e| error("empty Recycle Bin", &path, &e))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parents() {
-        for (p, up) in [(r"C:\a", r"C:\"), (r"C:\a\b", r"C:\a"), (r"\\s\d\x", r"\\s\d")] {
-            assert_eq!(parent(&p.into()), Some(up.into()));
-        }
-    }
 }

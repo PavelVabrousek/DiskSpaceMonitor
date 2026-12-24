@@ -1,6 +1,9 @@
 //! A disk that exists only in memory, and the steps of a cleanup on it.
 #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used, dead_code)]
 
+pub mod usb;
+pub use usb::Usb;
+
 use dsm_core::cleanup::*;
 use dsm_core::duplicates::Duplicates;
 use dsm_core::log::ActionLog;
@@ -52,6 +55,9 @@ pub struct State {
     pub no_ids: bool,
     /// Changes the file while it is being read.
     pub writer: Option<String>,
+    /// Contents of files that were written. Other files follow a formula.
+    pub data: BTreeMap<String, Vec<u8>>,
+    pub usb: Usb,
 }
 
 #[derive(Default)]
@@ -111,7 +117,8 @@ impl DirectoryReader for Disk {
     fn read_dir(&self, path: &WinPath, _: &dyn Fn() -> bool, out: &mut Listing) -> Result<(), SysError> {
         let p = path.to_string();
         let s = self.0.lock().unwrap();
-        if p != r"C:\" && !s.items.contains_key(&p) {
+        s.plugged(path)?;
+        if p.len() > 3 && !s.items.contains_key(&p) {
             return Err(fail(path, 3));
         }
         let base = if p.ends_with('\\') { p } else { p + "\\" };
@@ -148,19 +155,12 @@ impl VolumeProvider for Disk {
         Vec::new()
     }
     fn resolve_root(&self, path: &WinPath) -> Result<RootInfo, SysError> {
-        let freed = self.0.lock().unwrap().deleted.len() as u64;
-        let volume = VolumeInfo {
-            root: r"C:\".into(),
-            label: String::new(),
-            file_system: if self.0.lock().unwrap().no_ids { "exFAT" } else { "NTFS" }.into(),
-            kind: DriveKind::Fixed,
-            total: 1 << 30,
-            free: 1000 + freed,
-            serial: 1,
-            seek_penalty: None,
-            file_table: None,
-        };
-        Ok(RootInfo { path: path.clone(), is_volume_root: path.to_string() == r"C:\", volume })
+        let s = self.0.lock().unwrap();
+        let mut r = usb::resolve(&s, path)?;
+        if s.no_ids {
+            r.volume.file_system = "exFAT".into();
+        }
+        Ok(r)
     }
 }
 
@@ -234,15 +234,14 @@ impl OpenContent for Open<'_> {
     }
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize, SysError> {
         let mut s = self.disk.0.lock().unwrap();
-        let i = s.items[&self.path];
-        let n = (i.size.saturating_sub(offset)).min(buf.len() as u64) as usize;
-        for (k, b) in buf[..n].iter_mut().enumerate() {
-            *b = i.byte(offset + k as u64);
-        }
+        let n = s.read(&self.path, offset, buf);
         if s.writer.as_ref() == Some(&self.path) {
             s.items.get_mut(&self.path).unwrap().modified += 1;
         }
         Ok(n)
+    }
+    fn has_extra_data(&self) -> Result<bool, SysError> {
+        Ok(self.path.ends_with(".streams"))
     }
 }
 
@@ -251,7 +250,8 @@ impl ContentReader for Disk {
         let p = path.to_string();
         let mut s = self.0.lock().unwrap();
         let i = *s.items.get(&p).ok_or_else(|| fail(path, 2))?;
-        assert_eq!(i.attributes & !ATTR_COMPRESSED, 0, "only ordinary files may be opened");
+        s.plugged(path)?;
+        assert_eq!(i.attributes & !(ATTR_COMPRESSED | Stamp::KEPT), 0, "only ordinary files may be opened");
         if guard == Guard::Unchanged {
             if s.in_use.contains(&p) {
                 return Err(fail(path, 32));
@@ -280,6 +280,7 @@ impl Remover for Disk {
             file_id: i.id,
             links: i.links,
             touched: i.modified.max(i.touched),
+            created: i.modified,
         };
         Ok(Box::new(Held { disk: self, path: p, facts, purpose }))
     }

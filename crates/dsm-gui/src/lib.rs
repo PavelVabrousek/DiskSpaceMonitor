@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod app;
+mod backup;
 mod cleaning;
 mod reclaim;
 mod session;
@@ -25,7 +26,8 @@ pub fn windows_system() -> System {
         shell: os.clone(),
         remover: os.clone(),
         contents: os.clone(),
-        bin: os,
+        bin: os.clone(),
+        writer: os,
         places: std::sync::Arc::new(dsm_windows::places()),
         log: dsm_windows::log_path(),
     }

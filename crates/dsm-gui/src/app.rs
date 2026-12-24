@@ -1,9 +1,12 @@
 //! The window: puts the views together and carries out what they ask for.
 
-use crate::cleaning::{Cleaning, Stage};
+use crate::backup;
+use crate::cleaning::{Cleaning, Stage, Work};
 use crate::reclaim::{Finds, Page, PlaceStage};
 use crate::session::Session;
-use crate::views::{Action, ListState, bars, bin, choose, cleanup, largest, map, reclaim, start, tree, types};
+use crate::views::{
+    Action, ListState, backup as backup_view, bars, bin, choose, cleanup, largest, map, reclaim, start, tree, types,
+};
 use crate::{style, text};
 use dsm_core::cleanup::known::{Known, Measured, PlaceReport, look};
 use dsm_core::cleanup::{CleanupReport, ReviewedPlan, Tools, empty_bin};
@@ -11,8 +14,11 @@ use dsm_core::duplicates::{Duplicates, Keep};
 use dsm_core::exclude::Exclusions;
 use dsm_core::log::{self, ActionLog, Event as LogEvent, Line};
 use dsm_core::path::WinPath;
-use dsm_core::platform::{BinInfo, ContentReader, RecycleBin, Remover, ScanPlatform, Shell, SysError, VolumeInfo};
+use dsm_core::platform::{
+    BinInfo, ContentReader, RecycleBin, Remover, ScanPlatform, Shell, SysError, VolumeInfo, Writer,
+};
 use dsm_core::protect::Places;
+use dsm_core::restore::RestoreTo;
 use dsm_core::scan::{CancelToken, Phase};
 use dsm_core::tree::{NodeId, SizeMode};
 use eframe::egui::{
@@ -32,6 +38,7 @@ pub struct System {
     pub remover: Arc<dyn Remover>,
     pub contents: Arc<dyn ContentReader>,
     pub bin: Arc<dyn RecycleBin>,
+    pub writer: Arc<dyn Writer>,
     pub places: Arc<Places>,
     /// The file that records every removal. Nothing is removed without it.
     pub log: Option<PathBuf>,
@@ -61,6 +68,10 @@ enum Message {
     PlaceCleaned(u64, PlaceReport, Vec<WinPath>),
     KeepIn(WinPath),
     Protect(WinPath),
+    Backup(u64, Box<backup::Answer>),
+    BackupPlace(WinPath),
+    OpenBackup(WinPath),
+    RestoreFolder(WinPath),
 }
 
 pub struct App {
@@ -90,6 +101,7 @@ pub struct App {
     choose: ListState,
     place: ListState,
     bins: bin::BinState,
+    backup: backup::State,
     unfinished: Vec<Line>,
     /// The window was closed during a cleanup and closes when the current item is done.
     closing: bool,
@@ -123,6 +135,7 @@ impl App {
             choose: ListState::default(),
             place: ListState::default(),
             bins: bin::BinState::default(),
+            backup: backup::State::default(),
             unfinished: Vec::new(),
             closing: false,
         };
@@ -159,6 +172,7 @@ impl App {
     pub fn is_settled(&self) -> bool {
         self.session.as_ref().map_or(self.drives.is_some(), Session::is_settled)
             && (!self.bins.open || self.bins.bins.is_some())
+            && self.backup.is_settled()
     }
 
     /// What the scan is doing, or `None` on the start screen.
@@ -238,12 +252,82 @@ impl App {
                 }
                 Message::Failed(e) => self.notice = Some((e, Instant::now())),
                 Message::Unfinished(l) => self.unfinished = l,
+                Message::Backup(n, a) if self.backup.is_current(n) => self.backup_answer(*a),
+                Message::BackupPlace(f) => {
+                    let job = self.backup.choose_place(f, &self.system);
+                    self.backup_job(job);
+                }
+                Message::OpenBackup(f) => {
+                    let job = self.backup.open(f, &self.system);
+                    self.backup_job(Some(job));
+                }
+                Message::RestoreFolder(f) => {
+                    if let backup::Stage::Show(o) = &mut self.backup.stage {
+                        o.to = RestoreTo::Folder(f);
+                    }
+                }
                 m => self.receive_finds(m),
             }
         }
         if self.notice.as_ref().is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(10)) {
             self.notice = None;
         }
+    }
+
+    fn backup_job(&self, job: Option<Work<(u64, Option<backup::Answer>)>>) {
+        if let Some(job) = job {
+            self.in_background(move || {
+                let (n, answer) = job();
+                Some(Message::Backup(n, Box::new(answer?)))
+            });
+        }
+    }
+
+    fn backup_answer(&mut self, a: backup::Answer) {
+        match &a {
+            backup::Answer::Copied(r) => {
+                if let Some(s) = &mut self.session {
+                    s.backed_up(r);
+                }
+                self.load_bins();
+            }
+            backup::Answer::Restored(r) if r.restored > 0 => {
+                if let Some(s) = &mut self.session {
+                    s.changed_outside(&self.backup.restored_into);
+                }
+            }
+            _ => {}
+        }
+        self.backup.receive(a);
+    }
+
+    fn backup_request(&mut self, r: backup_view::Request) {
+        use backup_view::Request as R;
+        let job = match r {
+            R::Place(f) => self.backup.choose_place(f, &self.system),
+            R::PickPlace => return self.pick(Message::BackupPlace),
+            R::Drives => Some(self.backup.load_drives(&self.system)),
+            R::Start(seen) => self.or_notice(|b, s| b.start_copy(seen, s)),
+            R::Open(f) => Some(self.backup.open(f, &self.system)),
+            R::PickBackup => return self.pick(Message::OpenBackup),
+            R::Find => Some(self.backup.find(&self.system, None)),
+            R::Continue => self.backup.resume(&self.system),
+            R::Restore => self.or_notice(|b, s| b.start_restore(s)),
+            R::PickRestoreFolder => return self.pick(Message::RestoreFolder),
+            R::Explorer(f) => {
+                let shell = self.system.shell.clone();
+                return self.in_background(move || {
+                    let e = shell.show_in_explorer(&f).err()?;
+                    Some(Message::Failed(text::could_not(text::SHOW_IN_EXPLORER, &e.to_string())))
+                });
+            }
+            R::OpenLog => return self.open_log(),
+        };
+        self.backup_job(job);
+    }
+
+    fn or_notice<T>(&mut self, f: impl FnOnce(&mut backup::State, &System) -> Result<T, String>) -> Option<T> {
+        f(&mut self.backup, &self.system).map_err(|e| self.notice = Some((e, Instant::now()))).ok()
     }
 
     /// Results for the page that shows where space can be freed.
@@ -456,7 +540,7 @@ impl App {
 
     fn keys(&mut self, ui: &Ui, actions: &mut Vec<Action>) {
         let Some(s) = &mut self.session else { return };
-        if s.cleaning.open || s.reclaim.open || self.bins.open || !self.unfinished.is_empty() {
+        if s.cleaning.open || s.reclaim.open || self.bins.open || self.backup.open || !self.unfinished.is_empty() {
             return;
         }
         if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
@@ -488,6 +572,8 @@ impl App {
         let mut again = None;
         let mut open_bins = false;
         let mut open_reclaim = false;
+        let mut open_backups = false;
+        let busy = self.session.as_ref().is_some_and(Session::is_busy);
         ui.horizontal(|ui| {
             if let Some(s) = &self.session {
                 if ui.button(text::DRIVES).clicked() {
@@ -529,6 +615,9 @@ impl App {
             if ui.button(text::RECYCLE_BIN).clicked() {
                 open_bins = true;
             }
+            if ui.add_enabled(!busy, Button::new(text::BACKUPS)).clicked() {
+                open_backups = true;
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.menu_button(text::VIEW, |ui| self.view_menu(ui));
                 if ui.button(text::EXCLUSIONS).clicked() {
@@ -538,6 +627,10 @@ impl App {
         });
         if open_reclaim {
             self.open_reclaim();
+        }
+        if open_backups {
+            let job = self.backup.find(&self.system, None);
+            self.backup_job(Some(job));
         }
         if open_bins {
             self.bins.open = true;
@@ -594,6 +687,13 @@ impl App {
                         Err(e) => self.notice = Some((e, Instant::now())),
                     }
                 }
+                Some(cleanup::Request::BackUp) => {
+                    if let Stage::Ready(plan) = &s.cleaning.stage {
+                        let job = self.backup.start(plan.clone(), &self.system);
+                        s.cleaning.open = false;
+                        self.backup_job(Some(job));
+                    }
+                }
                 Some(cleanup::Request::OpenLog) => self.open_log(),
                 Some(cleanup::Request::RecycleBin) => {
                     s.cleaning.open = false;
@@ -609,6 +709,11 @@ impl App {
             for r in ask {
                 self.reclaim_request(r);
             }
+        }
+        if self.backup.open
+            && let Some(r) = backup_view::show(ctx, &mut self.backup)
+        {
+            self.backup_request(r);
         }
         if self.bins.open {
             match bin::show(ctx, &mut self.bins) {
@@ -643,10 +748,12 @@ impl App {
 
     /// Lets a running cleanup finish its current item before the window closes.
     fn close_carefully(&mut self, ctx: &Context) {
-        let running = self.session.as_ref().is_some_and(|s| s.cleaning.is_running() || s.reclaim.is_cleaning());
+        let running = self.session.as_ref().is_some_and(|s| s.cleaning.is_running() || s.reclaim.is_cleaning())
+            || self.backup.is_running();
         if ctx.input(|i| i.viewport().close_requested()) && running {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.closing = true;
+            self.backup.cancel();
             if let Some(Session { cleaning: Cleaning { stage: Stage::Running { cancel, .. }, .. }, .. }) = &self.session
             {
                 cancel.cancel();

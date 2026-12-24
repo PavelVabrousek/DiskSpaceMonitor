@@ -59,6 +59,33 @@ impl Handle {
         Ok(Self(h))
     }
 
+    /// # Safety
+    /// The handle must be open, and nothing else may close it.
+    pub unsafe fn from_raw(h: HANDLE) -> Self {
+        Self(h)
+    }
+
+    /// Writes one fixed-size information structure.
+    ///
+    /// # Safety
+    /// `T` must be the structure Windows documents for `class`.
+    pub unsafe fn set_info<T>(&self, class: FILE_INFO_BY_HANDLE_CLASS, value: &T) -> windows::core::Result<()> {
+        // SAFETY: the pointer and the size describe `value`; the caller guarantees the type.
+        unsafe { SetFileInformationByHandle(self.0, class, (&raw const *value).cast(), size_of::<T>() as u32) }
+    }
+
+    /// Attributes and reparse tag.
+    pub fn kind(&self) -> windows::core::Result<(u32, u32)> {
+        // SAFETY: structure and class belong together according to the Windows documentation.
+        let r: windows::core::Result<FILE_ATTRIBUTE_TAG_INFO> = unsafe { self.info(FileAttributeTagInfo) };
+        r.map(|t| (t.FileAttributes, t.ReparseTag)).or_else(|_| {
+            // FAT drives refuse this question, because they have no reparse points.
+            // SAFETY: as above.
+            let basic: FILE_BASIC_INFO = unsafe { self.info(FileBasicInfo) }?;
+            Ok((basic.FileAttributes, 0))
+        })
+    }
+
     pub fn raw(&self) -> HANDLE {
         self.0
     }

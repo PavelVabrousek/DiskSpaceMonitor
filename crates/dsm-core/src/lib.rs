@@ -5,15 +5,18 @@
 #![forbid(unsafe_code)]
 
 pub mod cleanup;
+pub mod copy;
 pub mod duplicates;
 pub mod exclude;
 pub mod export;
 pub mod filter;
 pub mod finds;
 pub mod log;
+pub mod manifest;
 pub mod path;
 pub mod platform;
 pub mod protect;
+pub mod restore;
 pub mod scan;
 pub mod stats;
 pub mod tree;
