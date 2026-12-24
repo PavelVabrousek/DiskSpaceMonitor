@@ -5,11 +5,26 @@
 #![forbid(unsafe_code)]
 
 mod app;
+mod cleaning;
 mod session;
 mod style;
 mod text;
 mod views;
 mod worker;
 
-pub use app::App;
+pub use app::{App, System};
 pub use text::could_not_start;
+
+/// The real operating system.
+#[cfg(windows)]
+pub fn windows_system() -> System {
+    let os = std::sync::Arc::new(dsm_windows::Windows);
+    System {
+        disk: os.clone(),
+        shell: os.clone(),
+        remover: os.clone(),
+        bin: os,
+        places: std::sync::Arc::new(dsm_windows::places()),
+        log: dsm_windows::log_path(),
+    }
+}

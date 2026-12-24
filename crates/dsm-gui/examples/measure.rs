@@ -19,7 +19,6 @@ mod windows {
     use dsm_core::scan::Phase;
     use dsm_gui::App;
     use eframe::egui::{self, Event, Key, Modifiers, ViewportCommand, pos2};
-    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     struct Measure {
@@ -121,8 +120,7 @@ mod windows {
             "DiskSpaceMonitor measurement",
             options,
             Box::new(move |cc| {
-                let os = Arc::new(dsm_windows::Windows);
-                let mut app = App::new(&cc.egui_ctx, os.clone(), os);
+                let mut app = App::new(&cc.egui_ctx, dsm_gui::windows_system());
                 app.scan(vec![WinPath::from(folder.as_str())]);
                 let now = Instant::now();
                 Ok(Box::new(Measure {

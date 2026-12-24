@@ -4,7 +4,7 @@ use super::{Action, Columns, ListState, ROW, item_menu, line, list, moved, row_b
 use crate::session::Session;
 use crate::style::palette;
 use crate::text;
-use eframe::egui::{Align2, Color32, Id, Key, Modifiers, Rect, Shape, Ui, pos2, vec2};
+use eframe::egui::{Align2, Id, Key, Modifiers, Rect, Ui, pos2, vec2};
 
 const INDENT: f32 = 16.0;
 
@@ -61,20 +61,16 @@ pub fn show(ui: &mut Ui, s: &mut Session, state: &mut ListState, out: &mut Vec<A
         let x = c.name.left() + f32::from(r.level.min(40)) * INDENT;
         let arrow = Rect::from_center_size(pos2(x + 6.0, y), vec2(18.0, ROW));
         if item.can_enter {
-            let points = if r.open {
-                [vec2(-4.5, -2.5), vec2(4.5, -2.5), vec2(0.0, 3.5)]
-            } else {
-                [vec2(-2.5, -4.5), vec2(3.5, 0.0), vec2(-2.5, 4.5)]
-            };
-            let points = points.map(|v| arrow.center() + v).to_vec();
-            ui.painter().add(Shape::convex_polygon(points, p.quiet, (0.0, Color32::TRANSPARENT)));
+            super::arrow(ui.painter(), arrow.center(), r.open, p.quiet);
         }
         symbol(ui.painter(), pos2(x + 25.0, y), &item, &p);
         let mut name = c.name;
         name.min.x = x + 38.0;
         let used = line(ui.painter(), name, Align2::LEFT_CENTER, &item.name, 13.5, ink);
         name.min.x += used + 8.0;
-        line(ui.painter(), name, Align2::LEFT_CENTER, item.note, 12.0, p.quiet);
+        let listed = s.cleaning.contains(r.node);
+        let (note, color) = if listed { (text::LISTED, p.accent) } else { (item.note, p.quiet) };
+        line(ui.painter(), name, Align2::LEFT_CENTER, note, 12.0, color);
         line(ui.painter(), c.size, Align2::RIGHT_CENTER, &item.size_text, 13.0, ink);
         if item.share > 0.0 {
             let bar = Rect::from_min_max(pos2(c.share.left(), y - 8.0), pos2(c.share.right(), y + 8.0));

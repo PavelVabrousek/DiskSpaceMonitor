@@ -1,7 +1,9 @@
 //! One scan and everything the views share: selection, zoom, filters and results.
 
+use crate::cleaning::{Cleaning, Stage};
 use crate::text;
 use crate::worker::*;
+use dsm_core::cleanup::{CleanupReport, Outcome};
 use dsm_core::exclude::Exclusions;
 use dsm_core::export::{format_size, format_time};
 use dsm_core::filter::{Filter, TICKS_PER_DAY};
@@ -85,6 +87,11 @@ pub struct Session {
     pub crumbs: Vec<(NodeId, String)>,
     pub balance: Vec<DriveBalance>,
     pub skipped: Vec<String>,
+    pub cleaning: Cleaning,
+    /// Folders to read again after a cleanup removed only a part.
+    to_rescan: Vec<NodeId>,
+    /// The figures of the drive are older than the last cleanup and would not add up.
+    drive_outdated: bool,
     pub totals: Totals,
 }
 
@@ -137,6 +144,9 @@ impl Session {
             crumbs: Vec::new(),
             balance: Vec::new(),
             skipped: Vec::new(),
+            cleaning: Cleaning::default(),
+            to_rescan: Vec::new(),
+            drive_outdated: false,
             totals: Totals::default(),
         })
     }
@@ -148,6 +158,8 @@ impl Session {
     /// True if nothing is running and all views show the current state.
     pub fn is_settled(&self) -> bool {
         self.job.is_none()
+            && self.to_rescan.is_empty()
+            && !matches!(self.cleaning.stage, Stage::Reviewing(_) | Stage::Running { .. })
             && self.layout.as_ref().is_some_and(|l| l.number == self.layout_wanted)
             && self.figures.as_ref().is_some_and(|f| f.number == self.figures_wanted)
     }
@@ -185,6 +197,7 @@ impl Session {
         }
         let parent = self.read().parent(n);
         self.tree.write().unwrap_or_else(PoisonError::into_inner).exclude(n);
+        self.leave_removed();
         self.after_change();
         if let Some(p) = parent {
             self.select(p);
@@ -351,22 +364,7 @@ impl Session {
                 Ok(_) => {}
                 Err(e) => self.error = Some(e.to_string()),
             }
-            // The rescanned folder may no longer contain what was selected.
-            let (gone, root) = {
-                let t = self.read();
-                let gone = |n: NodeId| t.has(n, flag::REMOVED);
-                ([gone(self.zoom), gone(self.scope), self.selected.is_some_and(gone)], t.roots().next().map(|r| r.0))
-            };
-            let root_or_top = root.unwrap_or(NodeId::TOP);
-            if gone[0] {
-                self.zoom = root_or_top;
-            }
-            if gone[1] {
-                self.scope = root_or_top;
-            }
-            if gone[2] {
-                self.selected = root;
-            }
+            self.leave_removed();
             self.after_change();
         } else if self.is_busy() {
             // Show the growing tree about once a second, less often if that is hard work.
@@ -414,6 +412,43 @@ impl Session {
         self.crumbs = crumbs.unwrap_or_else(|| std::mem::take(&mut self.crumbs));
     }
 
+    /// Moves selection, zoom and scope away from items that no longer exist, and drops such
+    /// items from the cleanup list.
+    fn leave_removed(&mut self) {
+        let t = self.tree.read().unwrap_or_else(PoisonError::into_inner);
+        let up = |n: NodeId| {
+            let mut at = n;
+            while t.has(at, flag::REMOVED) {
+                at = t.parent(at).unwrap_or(NodeId::TOP);
+            }
+            at
+        };
+        self.zoom = up(self.zoom);
+        self.scope = up(self.scope);
+        self.selected = self.selected.map(up).filter(|n| *n != NodeId::TOP);
+        let dropped = self.cleaning.list.drop_outdated(&t);
+        drop(t);
+        if dropped > 0 {
+            self.cleaning.changed();
+        }
+    }
+
+    /// Shows the result of a cleanup. The removed items are already out of the tree.
+    pub fn cleaned(&mut self, report: CleanupReport) {
+        let partly = report.results.iter().filter(|r| matches!(r.outcome, Outcome::Partly(_)));
+        self.to_rescan.extend(partly.map(|r| r.node));
+        self.cleaning.stage = Stage::Unchecked;
+        self.leave_removed();
+        self.cleaning.stage = Stage::Done(report);
+        self.drive_outdated = true;
+        self.after_change();
+    }
+
+    /// The next folder to read again, once nothing else is running.
+    pub fn next_rescan(&mut self) -> Option<NodeId> {
+        if self.job.is_some() { None } else { self.to_rescan.pop() }
+    }
+
     pub fn set_map_size(&mut self, w: f32, h: f32) {
         let new = (w.floor(), h.floor());
         if new != self.map_size {
@@ -423,7 +458,7 @@ impl Session {
     }
 
     fn read_summary(&mut self) {
-        let done = self.summary.as_ref().is_some_and(|s| !s.cancelled) && !self.is_busy();
+        let done = self.summary.as_ref().is_some_and(|s| !s.cancelled) && !self.is_busy() && !self.drive_outdated;
         let read = self.with_tree(|t| {
             let balance = if done { drive_balance(t) } else { Vec::new() };
             (t.totals(NodeId::TOP), balance, t.skipped().iter().map(|(_, e)| e.path.clone()).collect::<Vec<_>>())

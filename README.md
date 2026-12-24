@@ -2,7 +2,7 @@
 
 A local Windows app, written in Rust, that shows which folders and file types use the space on a disk and helps to reclaim it safely. It makes no network requests.
 
-**Status:** milestone 2 of 7. The window with folder tree, treemap, file types and largest files works, and so does the read-only command line tool, `dsm`. Everything that removes files comes later; so far nothing here can change a file.
+**Status:** milestone 3 of 7. The window shows what uses the space, and a cleanup list moves items to the Recycle Bin or deletes them after a review. Finding duplicates and backing up come later.
 
 ## Use the window
 
@@ -13,6 +13,22 @@ Start `DiskSpaceMonitor.exe`, then scan a drive, several drives or a folder. The
 - Double-click in the treemap or press Enter in the tree to zoom in. Backspace zooms out.
 - Right-click an item to open it, show it in Explorer, copy its path, see its properties, rescan it or exclude it.
 - Keys: arrows in every list, F5 rescans the selected folder, Ctrl+F searches, Ctrl+C copies the path, Ctrl + and Ctrl - change the text size.
+
+## Clean up
+
+Nothing is removed until you collect items, review them and confirm.
+
+1. Right-click an item and choose "Add to cleanup list", or select it and press Delete.
+2. Open the cleanup list. The app compares every item with the disk and shows what it will not touch, and why.
+3. Move the rest to the Recycle Bin. Permanent deletion is separate and asks again.
+
+What the app guarantees:
+
+- The Windows folder, program folders, drive roots, user profile folders and system files are never removed. No setting changes that. The check uses the true location, after links and short names are resolved.
+- Right before each item is touched, its size, time and ID are compared with the scan once more. A folder is skipped if anything in it is new, missing or different.
+- Junctions and symbolic links are never followed. Folders with online-only files are not removed, because that would also remove the online copy.
+- An item that Windows cannot recycle stays where it is.
+- Every step is written to `%LOCALAPPDATA%\DiskSpaceMonitor\actions.jsonl` before and after it happens.
 
 ## Use the command line
 
@@ -37,8 +53,8 @@ dsm scan C:\ --json report.json --csv items.csv
 
 | Crate | Purpose |
 | --- | --- |
-| `crates/dsm-core` | Disk model, scanner, statistics, exports. No Windows calls, no `unsafe` |
-| `crates/dsm-windows` | All Windows calls and all `unsafe` code. Read-only so far |
+| `crates/dsm-core` | Disk model, scanner, statistics, exports, cleanup rules. No Windows calls, no `unsafe` |
+| `crates/dsm-windows` | All Windows calls and all `unsafe` code |
 | `crates/dsm-gui` | The window. It only draws; all work runs on other threads |
 | `crates/dsm-cli` | The `dsm` command |
 | `experiments` | Throwaway programs that tested the design; not part of the app |
@@ -53,4 +69,4 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo build --release -p dsm-cli -p dsm-gui
 ```
 
-The tests of `dsm-windows` run on Windows only and work inside a temporary folder they create. On other systems, `cargo test` covers the core and the window with a simulated disk. Set `DSM_SCREENSHOTS` to a folder to keep pictures of the window from the tests.
+The tests of `dsm-windows` run on Windows only and work inside a temporary folder they create. The cleanup tests leave a few small files in the Recycle Bin. On other systems, `cargo test` covers the core and the window with a simulated disk. Set `DSM_SCREENSHOTS` to a folder to keep pictures of the window from the tests.

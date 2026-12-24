@@ -1,31 +1,52 @@
 //! The window: puts the views together and carries out what they ask for.
 
+use crate::cleaning::{Cleaning, Stage};
 use crate::session::Session;
-use crate::views::{Action, ListState, bars, largest, map, start, tree, types};
+use crate::views::{Action, ListState, bars, bin, cleanup, largest, map, start, tree, types};
 use crate::{style, text};
+use dsm_core::cleanup::{CleanupReport, ReviewedPlan, empty_bin};
 use dsm_core::exclude::Exclusions;
+use dsm_core::log::{self, ActionLog, Event as LogEvent, Line};
 use dsm_core::path::WinPath;
-use dsm_core::platform::{ScanPlatform, Shell, SysError, VolumeInfo};
+use dsm_core::platform::{BinInfo, RecycleBin, Remover, ScanPlatform, Shell, SysError, VolumeInfo};
+use dsm_core::protect::Places;
 use dsm_core::scan::Phase;
 use dsm_core::tree::{NodeId, SizeMode};
 use eframe::egui::{
     self, Align, Button, CentralPanel, Context, Event, Frame, Key, Layout, Margin, Modifiers, Panel, ScrollArea,
     TextEdit, ThemePreference, Ui, Window,
 };
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
+
+/// Everything the window needs from the operating system.
+#[derive(Clone)]
+pub struct System {
+    pub disk: Arc<dyn ScanPlatform>,
+    pub shell: Arc<dyn Shell>,
+    pub remover: Arc<dyn Remover>,
+    pub bin: Arc<dyn RecycleBin>,
+    pub places: Arc<Places>,
+    /// The file that records every removal. Nothing is removed without it.
+    pub log: Option<PathBuf>,
+}
 
 /// Results of work on other threads.
 enum Message {
     Drives(Vec<VolumeInfo>),
     Folder(WinPath),
     Failed(String),
+    Reviewed(u64, Option<ReviewedPlan>),
+    Cleaned(CleanupReport),
+    Bins(bin::Bins),
+    Emptied(Option<String>),
+    Unfinished(Vec<Line>),
 }
 
 pub struct App {
-    platform: Arc<dyn ScanPlatform>,
-    shell: Arc<dyn Shell>,
+    system: System,
     ctx: Context,
     sender: Sender<Message>,
     messages: Receiver<Message>,
@@ -47,15 +68,19 @@ pub struct App {
     largest: ListState,
     types: ListState,
     map: map::MapState,
+    review: ListState,
+    bins: bin::BinState,
+    unfinished: Vec<Line>,
+    /// The window was closed during a cleanup and closes when the current item is done.
+    closing: bool,
 }
 
 impl App {
-    pub fn new(ctx: &Context, platform: Arc<dyn ScanPlatform>, shell: Arc<dyn Shell>) -> Self {
+    pub fn new(ctx: &Context, system: System) -> Self {
         style::install(ctx);
         let (sender, messages) = channel();
         let app = Self {
-            platform,
-            shell,
+            system,
             ctx: ctx.clone(),
             sender,
             messages,
@@ -74,13 +99,24 @@ impl App {
             largest: ListState::default(),
             types: ListState::default(),
             map: map::MapState::default(),
+            review: ListState::default(),
+            bins: bin::BinState::default(),
+            unfinished: Vec::new(),
+            closing: false,
         };
         app.load_drives();
+        if let Some(path) = app.system.log.clone() {
+            app.in_background(move || match log::unfinished(&path) {
+                Ok(l) if l.is_empty() => None,
+                Ok(l) => Some(Message::Unfinished(l)),
+                Err(e) => Some(Message::Failed(e.to_string())),
+            });
+        }
         app
     }
 
     pub fn scan(&mut self, folders: Vec<WinPath>) {
-        match Session::start(self.platform.clone(), &self.ctx, folders, &self.exclusions, self.mode) {
+        match Session::start(self.system.disk.clone(), &self.ctx, folders, &self.exclusions, self.mode) {
             Ok(s) => {
                 self.session = Some(s);
                 self.start_error = None;
@@ -100,6 +136,7 @@ impl App {
     /// True if no work is running and everything shown is up to date.
     pub fn is_settled(&self) -> bool {
         self.session.as_ref().map_or(self.drives.is_some(), Session::is_settled)
+            && (!self.bins.open || self.bins.bins.is_some())
     }
 
     /// What the scan is doing, or `None` on the start screen.
@@ -123,8 +160,37 @@ impl App {
     }
 
     fn load_drives(&self) {
-        let platform = self.platform.clone();
+        let platform = self.system.disk.clone();
         self.in_background(move || Some(Message::Drives(platform.volumes())));
+    }
+
+    fn load_bins(&mut self) {
+        self.bins.bins = None;
+        let system = self.system.clone();
+        self.in_background(move || {
+            let read = |v: VolumeInfo| {
+                let info = system.bin.info(&v.root).map_err(|e| e.to_string());
+                (v.root, info)
+            };
+            Some(Message::Bins(system.disk.volumes().into_iter().map(read).collect()))
+        });
+    }
+
+    fn empty_bins(&mut self, which: Vec<(String, BinInfo)>) {
+        self.bins.bins = None;
+        let system = self.system.clone();
+        self.in_background(move || {
+            let run = || -> Result<(), String> {
+                let path = system.log.as_ref().ok_or(text::NO_LOG_FOLDER)?;
+                let mut log = ActionLog::open(path).map_err(|e| e.to_string())?;
+                for (root, seen) in &which {
+                    let r = empty_bin(&*system.bin, root, *seen, &mut log);
+                    r.map_err(|e| text::could_not(&text::empty_drive(root), &e.to_string()))?;
+                }
+                Ok(())
+            };
+            Some(Message::Emptied(run().err()))
+        });
     }
 
     fn receive(&mut self) {
@@ -132,6 +198,23 @@ impl App {
             match m {
                 Message::Drives(v) => self.drives = Some(start::drives(v)),
                 Message::Folder(f) => self.scan(vec![f]),
+                Message::Reviewed(n, plan) => {
+                    if let Some(s) = &mut self.session {
+                        s.cleaning.reviewed(n, plan);
+                    }
+                }
+                Message::Cleaned(report) => {
+                    if let Some(s) = &mut self.session {
+                        s.cleaned(report);
+                    }
+                    self.load_bins();
+                }
+                Message::Bins(b) => self.bins.bins = Some(b),
+                Message::Emptied(problem) => {
+                    self.bins.message = problem;
+                    self.load_bins();
+                }
+                Message::Unfinished(l) => self.unfinished = l,
                 Message::Failed(e) => self.notice = Some((e, Instant::now())),
             }
         }
@@ -148,7 +231,7 @@ impl App {
             Action::ShowInExplorer(n) => (n, text::SHOW_IN_EXPLORER, |s, p| s.show_in_explorer(p)),
             Action::Properties(n) => {
                 // This one must run here, because its window belongs to this thread.
-                if let Err(e) = self.shell.properties(&s.path(n)) {
+                if let Err(e) = self.system.shell.properties(&s.path(n)) {
                     self.notice = Some((text::could_not(text::PROPERTIES, &e.to_string()), Instant::now()));
                 }
                 return;
@@ -158,8 +241,28 @@ impl App {
                 self.notice = Some((text::COPIED.into(), Instant::now()));
                 return;
             }
+            Action::Cleanup(n) => {
+                if s.is_busy() || s.cleaning.is_running() {
+                    return;
+                }
+                let c = &mut s.cleaning;
+                let result = if c.list.nodes().contains(&n) {
+                    c.list.take_off(n);
+                    Ok(())
+                } else {
+                    let t = s.tree.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    c.list.add(&t, &self.system.places, n)
+                };
+                match result {
+                    Ok(()) => c.changed(),
+                    Err(e) => {
+                        self.notice = Some((text::could_not(text::ADD_TO_LIST, &e.to_string()), Instant::now()));
+                    }
+                }
+                return;
+            }
             Action::Rescan(n) => {
-                s.rescan(self.platform.clone(), n, &self.exclusions);
+                s.rescan(self.system.disk.clone(), n, &self.exclusions);
                 return;
             }
             Action::Exclude(n) => {
@@ -171,7 +274,7 @@ impl App {
                 return;
             }
         };
-        let (shell, path) = (self.shell.clone(), s.path(n));
+        let (shell, path) = (self.system.shell.clone(), s.path(n));
         self.in_background(move || {
             call(&*shell, &path).err().map(|e| Message::Failed(text::could_not(name, &e.to_string())))
         });
@@ -179,6 +282,9 @@ impl App {
 
     fn keys(&mut self, ui: &Ui, actions: &mut Vec<Action>) {
         let Some(s) = &mut self.session else { return };
+        if s.cleaning.open || self.bins.open || !self.unfinished.is_empty() {
+            return;
+        }
         if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
             ui.memory_mut(|m| m.request_focus(bars::search_id()));
         }
@@ -191,6 +297,11 @@ impl App {
         if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Backspace)) {
             s.zoom_out();
         }
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete))
+            && let Some(n) = s.selected
+        {
+            actions.push(Action::Cleanup(n));
+        }
         if ui.input(|i| i.events.iter().any(|e| matches!(e, Event::Copy)))
             && let Some(n) = s.selected
         {
@@ -201,6 +312,7 @@ impl App {
     fn toolbar(&mut self, ui: &mut Ui) {
         let mut close = false;
         let mut again = None;
+        let mut open_bins = false;
         ui.horizontal(|ui| {
             if let Some(s) = &self.session {
                 if ui.button(text::DRIVES).clicked() {
@@ -226,6 +338,16 @@ impl App {
                     }
                 }
             }
+            if let Some(s) = &mut self.session {
+                ui.separator();
+                let label = text::cleanup_button(s.cleaning.list.nodes().len());
+                if ui.add_enabled(!s.is_busy(), Button::new(label)).clicked() {
+                    s.cleaning.open = true;
+                }
+            }
+            if ui.button(text::RECYCLE_BIN).clicked() {
+                open_bins = true;
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.menu_button(text::VIEW, |ui| self.view_menu(ui));
                 if ui.button(text::EXCLUSIONS).clicked() {
@@ -233,6 +355,10 @@ impl App {
                 }
             });
         });
+        if open_bins {
+            self.bins.open = true;
+            self.load_bins();
+        }
         if close {
             // Dropping the session does not wait: its threads notice and end by themselves.
             if let Some(s) = self.session.take() {
@@ -262,6 +388,88 @@ impl App {
             if ui.add(Button::new(name).frame(false)).clicked() {
                 self.ctx.set_zoom_factor(to.clamp(0.6, 2.5));
             }
+        }
+    }
+
+    /// The cleanup list, the Recycle Bin and the notice about an interrupted cleanup.
+    fn dialogs(&mut self, ctx: &Context) {
+        if let Some(s) = &mut self.session
+            && s.cleaning.open
+        {
+            match cleanup::show(ctx, &mut s.cleaning, &mut self.review) {
+                Some(cleanup::Request::Review) => {
+                    let work = s.cleaning.start_review(&self.system, &s.tree);
+                    self.in_background(move || {
+                        let (n, plan) = work();
+                        Some(Message::Reviewed(n, plan))
+                    });
+                }
+                Some(cleanup::Request::Run(method, seen)) => {
+                    match s.cleaning.start_run(method, seen, &self.system, &s.tree) {
+                        Ok(work) => self.in_background(move || Some(Message::Cleaned(work()))),
+                        Err(e) => self.notice = Some((e, Instant::now())),
+                    }
+                }
+                Some(cleanup::Request::OpenLog) => {
+                    let (shell, log) = (self.system.shell.clone(), self.system.log.clone());
+                    self.in_background(move || {
+                        let path = WinPath::from(log?.to_str()?);
+                        let e = shell.open(&path).err()?;
+                        Some(Message::Failed(text::could_not(text::OPEN_LOG, &e.to_string())))
+                    });
+                }
+                Some(cleanup::Request::RecycleBin) => {
+                    s.cleaning.open = false;
+                    s.cleaning.stage = Stage::Unchecked;
+                    self.bins.open = true;
+                }
+                None => {}
+            }
+        }
+        if self.bins.open {
+            match bin::show(ctx, &mut self.bins) {
+                Some(bin::Request::Load) => self.load_bins(),
+                Some(bin::Request::Empty(which)) => self.empty_bins(which),
+                None => {}
+            }
+        }
+        if !self.unfinished.is_empty() {
+            egui::Modal::new(egui::Id::unique("unfinished")).show(ctx, |ui| {
+                ui.set_width(620.0);
+                ui.heading(text::UNFINISHED);
+                ui.label(text::UNFINISHED_TEXT);
+                ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                    for l in &self.unfinished {
+                        ui.label(&l.path);
+                    }
+                });
+                ui.add_space(8.0);
+                if ui.button(text::UNDERSTOOD).clicked() {
+                    let lines = std::mem::take(&mut self.unfinished);
+                    if let Some(mut log) = self.system.log.as_ref().and_then(|p| ActionLog::open(p).ok()) {
+                        for l in lines {
+                            // If this fails, the notice only appears again at the next start.
+                            let _ = log.write(l.action, LogEvent::Noticed, &l.path, 0, String::new());
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    /// Lets a running cleanup finish its current item before the window closes.
+    fn close_carefully(&mut self, ctx: &Context) {
+        let running = self.session.as_ref().is_some_and(|s| s.cleaning.is_running());
+        if ctx.input(|i| i.viewport().close_requested()) && running {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.closing = true;
+            if let Some(Session { cleaning: Cleaning { stage: Stage::Running { cancel, .. }, .. }, .. }) = &self.session
+            {
+                cancel.cancel();
+            }
+        } else if self.closing && !running {
+            self.closing = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 
@@ -333,6 +541,9 @@ impl eframe::App for App {
         let mut actions = Vec::new();
         if let Some(s) = &mut self.session {
             s.update(&ctx);
+            if let Some(n) = s.next_rescan() {
+                s.rescan(self.system.disk.clone(), n, &self.exclusions);
+            }
         }
         self.keys(ui, &mut actions);
         Panel::top("toolbar").frame(bar).show(ui, |ui| self.toolbar(ui));
@@ -384,7 +595,7 @@ impl eframe::App for App {
                 match start::show(ui, self.drives.as_mut(), self.start_error.as_deref()) {
                     Some(start::Choice::Scan(folders)) => self.scan(folders),
                     Some(start::Choice::PickFolder) => {
-                        let shell = self.shell.clone();
+                        let shell = self.system.shell.clone();
                         self.in_background(move || shell.pick_folder().map(Message::Folder));
                     }
                     Some(start::Choice::Refresh) => {
@@ -396,6 +607,8 @@ impl eframe::App for App {
             });
         }
         self.windows(&ctx);
+        self.dialogs(&ctx);
+        self.close_carefully(&ctx);
         for a in actions {
             self.run(a);
         }
