@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/dsm-core", "crates/dsm-windows", "crates/dsm-cli"]
+members = ["crates/dsm-core", "crates/dsm-windows", "crates/dsm-cli", "crates/dsm-gui"]
 exclude = ["experiments"]
 
 [workspace.package]

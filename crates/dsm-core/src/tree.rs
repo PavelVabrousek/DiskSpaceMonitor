@@ -295,16 +295,9 @@ impl Tree {
         self.flags[n.index()] |= f;
     }
 
-    /// Finds files with several names and counts the space of each once, at the name whose
-    /// path sorts first. Can be repeated after the tree changed.
-    pub(crate) fn count_links_once(&mut self) -> Vec<LinkGroup> {
-        for i in 0..self.len() {
-            if self.flags[i] & flag::HARD_LINK != 0 {
-                self.update_node(NodeId(i as u32), |t| {
-                    t.flags[i] &= !(flag::HARD_LINK | flag::COUNTED_ELSEWHERE);
-                });
-            }
-        }
+    /// Finds files with several names. The first name of each group is the one whose path
+    /// sorts first. Only reads, because it takes a while on a large disk.
+    pub(crate) fn find_links(&self) -> Vec<LinkGroup> {
         // (volume, file ID, node), so equal files end up next to each other.
         let mut ids: Vec<(u32, u128, u32)> = Vec::new();
         let volumes: Vec<Option<u32>> = self
@@ -338,13 +331,47 @@ impl Tree {
             names.sort_by_cached_key(|n| self.path(*n));
             groups.push(LinkGroup { names });
         }
-        for g in &groups {
+        groups
+    }
+
+    /// Counts the space of each group once, at its first name. Replaces earlier groups.
+    pub(crate) fn apply_links(&mut self, groups: &[LinkGroup]) {
+        for i in 0..self.len() {
+            if self.flags[i] & flag::HARD_LINK != 0 {
+                self.update_node(NodeId(i as u32), |t| {
+                    t.flags[i] &= !(flag::HARD_LINK | flag::COUNTED_ELSEWHERE);
+                });
+            }
+        }
+        for g in groups {
             for (i, n) in g.names.iter().enumerate() {
                 let extra = if i > 0 { flag::COUNTED_ELSEWHERE } else { 0 };
                 self.update_node(*n, |t| t.set_flag(*n, flag::HARD_LINK | extra));
             }
         }
-        groups
+    }
+
+    /// Stops counting an item and forgets everything inside it. Its space is then part of
+    /// what the scan cannot account for.
+    pub fn exclude(&mut self, n: NodeId) {
+        if n.index() >= self.len() || self.parent(n).is_none_or(|p| p == NodeId::TOP) || self.has(n, flag::REMOVED) {
+            return;
+        }
+        let inside = self.totals(n);
+        for c in self.descendants(n).collect::<Vec<_>>() {
+            self.set_flag(c, flag::REMOVED);
+        }
+        self.change_totals(n, |t| t.sub(&inside));
+        if let Some(f) = self.folder_mut(n) {
+            f.count = 0;
+        }
+        self.update_node(n, |t| t.set_flag(n, flag::EXCLUDED));
+        let mut skipped = std::mem::take(&mut self.skipped);
+        skipped.retain(|(s, _)| *s != n && !self.has(*s, flag::REMOVED));
+        self.skipped = skipped;
+        // Another name of an excluded hard link may have to carry its size now.
+        let groups = self.find_links();
+        self.apply_links(&groups);
     }
 
     /// Threads finish in a different order every time; reports should not.
@@ -491,6 +518,11 @@ impl Tree {
         })
     }
 
+    /// Starts a walk that can give up the lock on the tree between batches.
+    pub fn walk(&self, below: NodeId) -> Walk {
+        Walk { stack: vec![below], range: None }
+    }
+
     pub fn flags(&self, n: NodeId) -> u16 {
         self.flags.get(n.index()).copied().unwrap_or(flag::REMOVED)
     }
@@ -558,6 +590,34 @@ impl Tree {
     /// Folders that could not be read completely, with the reason.
     pub fn skipped(&self) -> &[(NodeId, SysError)] {
         &self.skipped
+    }
+}
+
+/// A paused walk over everything below a folder. It stays valid while a scan adds items.
+#[derive(Debug)]
+pub struct Walk {
+    stack: Vec<NodeId>,
+    range: Option<Range<u32>>,
+}
+
+impl Walk {
+    /// Visits about `limit` more items. Returns false once everything was visited.
+    pub fn next_batch(&mut self, t: &Tree, limit: usize, mut visit: impl FnMut(NodeId)) -> bool {
+        for _ in 0..limit {
+            loop {
+                if let Some(i) = self.range.as_mut().and_then(Iterator::next) {
+                    let n = NodeId(i);
+                    if t.has(n, flag::DIR) {
+                        self.stack.push(n);
+                    }
+                    visit(n);
+                    break;
+                }
+                let Some(folder) = self.stack.pop() else { return false };
+                self.range = t.folder_ref(folder).map(|f| f.first..f.first + f.count);
+            }
+        }
+        true
     }
 }
 

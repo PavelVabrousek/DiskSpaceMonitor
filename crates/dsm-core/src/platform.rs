@@ -166,3 +166,13 @@ pub trait VolumeProvider: Send + Sync {
 /// Everything a scan needs. It offers no way to change a file.
 pub trait ScanPlatform: DirectoryReader + FileProbe + VolumeProvider {}
 impl<T: DirectoryReader + FileProbe + VolumeProvider> ScanPlatform for T {}
+
+/// Actions the user starts from a menu. They open other programs; none changes a file.
+pub trait Shell: Send + Sync {
+    fn open(&self, path: &WinPath) -> Result<(), SysError>;
+    fn show_in_explorer(&self, path: &WinPath) -> Result<(), SysError>;
+    /// Must be called from the thread that runs the window.
+    fn properties(&self, path: &WinPath) -> Result<(), SysError>;
+    /// Asks the user for a folder. `None` if they cancelled.
+    fn pick_folder(&self) -> Option<WinPath>;
+}

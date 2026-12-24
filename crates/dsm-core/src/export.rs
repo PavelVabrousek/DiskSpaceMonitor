@@ -30,6 +30,22 @@ pub fn format_time(ticks: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", s / 3600, s / 60 % 60, s % 60)
 }
 
+/// Sizes in units of 1024, as Windows Explorer shows them.
+pub fn format_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["KB", "MB", "GB", "TB", "PB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut v = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while v >= 999.95 && unit + 1 < UNITS.len() {
+        v /= 1024.0;
+        unit += 1;
+    }
+    // One decimal of a terabyte would hide 50 GB.
+    if unit >= 3 { format!("{v:.3} {}", UNITS[unit]) } else { format!("{v:.1} {}", UNITS[unit]) }
+}
+
 fn state(t: &Tree, n: NodeId) -> String {
     [
         (flag::LINK, "link"),

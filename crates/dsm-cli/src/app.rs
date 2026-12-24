@@ -1,6 +1,6 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use dsm_core::exclude::Exclusions;
-use dsm_core::export::{Report, write_csv};
+use dsm_core::export::{Report, format_size as human, write_csv};
 use dsm_core::path::WinPath;
 use dsm_core::platform::VolumeProvider;
 use dsm_core::scan::{CancelToken, Phase, Scan, ScanOptions, ScanSummary};
@@ -85,22 +85,6 @@ pub fn main() -> ExitCode {
         eprintln!("dsm: {e}");
         ExitCode::FAILURE
     })
-}
-
-/// Sizes in units of 1024, as Windows Explorer shows them.
-fn human(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["KB", "MB", "GB", "TB", "PB"];
-    if bytes < 1024 {
-        return format!("{bytes} B");
-    }
-    let mut v = bytes as f64 / 1024.0;
-    let mut unit = 0;
-    while v >= 999.95 && unit + 1 < UNITS.len() {
-        v /= 1024.0;
-        unit += 1;
-    }
-    // One decimal of a terabyte would hide 50 GB.
-    if unit >= 3 { format!("{v:.3} {}", UNITS[unit]) } else { format!("{v:.1} {}", UNITS[unit]) }
 }
 
 fn percent(part: u64, whole: u64) -> f64 {

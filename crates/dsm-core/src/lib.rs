@@ -6,8 +6,10 @@
 
 pub mod exclude;
 pub mod export;
+pub mod filter;
 pub mod path;
 pub mod platform;
 pub mod scan;
 pub mod stats;
 pub mod tree;
+pub mod treemap;

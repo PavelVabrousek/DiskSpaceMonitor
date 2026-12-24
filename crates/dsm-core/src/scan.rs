@@ -424,8 +424,11 @@ fn confirm_sizes(
         return Ok(0);
     }
     let threads = {
-        let mut t = write(tree);
-        let groups = t.count_links_once();
+        // Searching takes a while, so readers may continue meanwhile. This thread is the only
+        // one that changes the tree, so nothing can change in between.
+        let groups = read(tree).find_links();
+        write(tree).apply_links(&groups);
+        let t = read(tree);
         let sizes = |n: NodeId| (t.size(n, SizeMode::Logical), t.size(n, SizeMode::Allocated));
         let special = |n: NodeId| {
             let (logical, allocated) = sizes(n);

@@ -2,9 +2,19 @@
 
 A local Windows app, written in Rust, that shows which folders and file types use the space on a disk and helps to reclaim it safely. It makes no network requests.
 
-**Status:** milestone 1 of 7. The scanner and a read-only command line tool, `dsm`, exist. The graphical interface and everything that removes files come later.
+**Status:** milestone 2 of 7. The window with folder tree, treemap, file types and largest files works, and so does the read-only command line tool, `dsm`. Everything that removes files comes later; so far nothing here can change a file.
 
-## Use
+## Use the window
+
+Start `DiskSpaceMonitor.exe`, then scan a drive, several drives or a folder. The views fill while the scan runs.
+
+- Click a folder, and file types and largest files describe that folder.
+- Click a file type to highlight it in the treemap and to limit the list to it. Search, size and age filters can be combined with it.
+- Double-click in the treemap or press Enter in the tree to zoom in. Backspace zooms out.
+- Right-click an item to open it, show it in Explorer, copy its path, see its properties, rescan it or exclude it.
+- Keys: arrows in every list, F5 rescans the selected folder, Ctrl+F searches, Ctrl+C copies the path, Ctrl + and Ctrl - change the text size.
+
+## Use the command line
 
 ```
 dsm drives
@@ -29,6 +39,7 @@ dsm scan C:\ --json report.json --csv items.csv
 | --- | --- |
 | `crates/dsm-core` | Disk model, scanner, statistics, exports. No Windows calls, no `unsafe` |
 | `crates/dsm-windows` | All Windows calls and all `unsafe` code. Read-only so far |
+| `crates/dsm-gui` | The window. It only draws; all work runs on other threads |
 | `crates/dsm-cli` | The `dsm` command |
 | `experiments` | Throwaway programs that tested the design; not part of the app |
 
@@ -39,7 +50,7 @@ Needs Rust 1.95 or newer.
 ```
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
-cargo build --release -p dsm-cli
+cargo build --release -p dsm-cli -p dsm-gui
 ```
 
-The tests of `dsm-windows` run on Windows only and work inside a temporary folder they create. On other systems, `cargo test` covers the core with a simulated disk.
+The tests of `dsm-windows` run on Windows only and work inside a temporary folder they create. On other systems, `cargo test` covers the core and the window with a simulated disk. Set `DSM_SCREENSHOTS` to a folder to keep pictures of the window from the tests.
