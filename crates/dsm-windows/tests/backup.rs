@@ -301,3 +301,35 @@ fn a_real_fat_drive() {
         std::panic::resume_unwind(e);
     }
 }
+
+/// Which folders can Windows recycle right after they were copied?
+#[test]
+fn probe_recycling() {
+    for case in ["plain", "read-only", "empty folder", "empty file", "large", "old times", "uncopied read-only"] {
+        let s = Sandbox::new();
+        let f = s.file(r"old\deep\one.bin", if case == "large" { 3 << 20 } else { 5000 });
+        let folder = s.0.join(r"data\old");
+        match case {
+            "read-only" | "uncopied read-only" => set_read_only(&f),
+            "empty folder" => fs::create_dir(folder.join("empty")).unwrap(),
+            "empty file" => _ = s.file(r"old\zero", 0),
+            "old times" => {
+                let old = SystemTime::now() - Duration::from_secs(400 * 86400);
+                File::options().write(true).open(&f).unwrap().set_modified(old).unwrap();
+            }
+            _ => {}
+        }
+        if case.starts_with("uncopied") {
+            let places = s.places();
+            let tools = Tools { platform: &Windows, remover: &Windows, contents: &Windows, places: &places };
+            let cancel = CancelToken::default();
+            let plan = review(DraftPlan::from_disk(&[wide(&folder)], &tools, &cancel).unwrap(), &tools, &cancel).unwrap();
+            let seen = plan.figures();
+            let r = run(plan.approve(Method::Recycle, seen).unwrap(), &tools, &mut s.log(), &CleanupProgress::default(), &cancel);
+            println!("PROBE {case}: {:?}", r.results[0].outcome);
+            continue;
+        }
+        let r = s.back_up(&[&folder], s.new_target(), After::Recycle);
+        println!("PROBE {case}: {:?}", r.results[0].outcome);
+    }
+}
