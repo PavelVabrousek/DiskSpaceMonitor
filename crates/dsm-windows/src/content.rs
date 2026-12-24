@@ -27,9 +27,8 @@ impl Content {
     /// Fails for everything but an ordinary file.
     pub fn new(handle: Handle, path: &WinPath) -> Result<Self, SysError> {
         let fail = |e: windows::core::Error| error("open to compare", path, &e);
-        // SAFETY: structure and class belong together according to the Windows documentation.
-        let tag: FILE_ATTRIBUTE_TAG_INFO = unsafe { handle.info(FileAttributeTagInfo) }.map_err(fail)?;
-        let e = RawEntry { attributes: tag.FileAttributes, reparse_tag: tag.ReparseTag, ..Default::default() };
+        let (attributes, reparse_tag) = handle.kind().map_err(fail)?;
+        let e = RawEntry { attributes, reparse_tag, ..Default::default() };
         if e.is_dir() || e.is_link() || e.is_cloud_only() {
             // 50: not supported. It may have been an ordinary file when it was scanned.
             return Err(SysError { operation: "open to compare", path: path.to_string(), code: 50 });

@@ -74,6 +74,18 @@ impl Handle {
         unsafe { SetFileInformationByHandle(self.0, class, (&raw const *value).cast(), size_of::<T>() as u32) }
     }
 
+    /// Attributes and reparse tag.
+    pub fn kind(&self) -> windows::core::Result<(u32, u32)> {
+        // SAFETY: structure and class belong together according to the Windows documentation.
+        let r: windows::core::Result<FILE_ATTRIBUTE_TAG_INFO> = unsafe { self.info(FileAttributeTagInfo) };
+        r.map(|t| (t.FileAttributes, t.ReparseTag)).or_else(|_| {
+            // FAT drives refuse this question, because they have no reparse points.
+            // SAFETY: as above.
+            let basic: FILE_BASIC_INFO = unsafe { self.info(FileBasicInfo) }?;
+            Ok((basic.FileAttributes, 0))
+        })
+    }
+
     pub fn raw(&self) -> HANDLE {
         self.0
     }
