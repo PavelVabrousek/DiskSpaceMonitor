@@ -150,6 +150,10 @@ fn scan(a: &ScanArgs) -> Result<ExitCode, Box<dyn Error>> {
     while !scan.is_finished() {
         std::thread::sleep(Duration::from_millis(20));
         ticks += 1;
+        if !live && ticks.is_multiple_of(500) {
+            let p = &scan.progress;
+            eprintln!("{} s: {:?}, {} items, {}", ticks / 50, p.phase(), p.items(), human(p.allocated()));
+        }
         if live && ticks.is_multiple_of(10) {
             let p = &scan.progress;
             match p.phase() {
