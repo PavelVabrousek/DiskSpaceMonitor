@@ -408,7 +408,7 @@ fn collect(
 }
 
 /// Counts hard links once, and reads sizes again where folder entries can be wrong: files
-/// with several names, and sparse or compressed files, including those that only show by
+/// whose names disagree, and sparse or compressed files, including those that only show by
 /// claiming to use no space. Returns how many could not be read.
 fn confirm_sizes(
     platform: &dyn ScanPlatform,
@@ -423,17 +423,26 @@ fn confirm_sizes(
     }
     let threads = {
         let mut t = write(tree);
-        work.append(&mut t.count_links_once());
+        let groups = t.count_links_once();
+        let sizes = |n: NodeId| (t.size(n, SizeMode::Logical), t.size(n, SizeMode::Allocated));
         let special = |n: NodeId| {
-            !t.has(n, flag::DIR | flag::LINK | flag::CLOUD_ONLY | flag::EXCLUDED | flag::REMOVED | flag::HARD_LINK)
-                && (t.attributes(n) & (ATTR_SPARSE | ATTR_COMPRESSED) != 0
-                    || t.size(n, SizeMode::Allocated) == 0 && t.size(n, SizeMode::Logical) >= SMALLEST_HIDDEN)
+            let (logical, allocated) = sizes(n);
+            t.attributes(n) & (ATTR_SPARSE | ATTR_COMPRESSED) != 0 || allocated == 0 && logical >= SMALLEST_HIDDEN
         };
-        let single = |n: NodeId| LinkGroup { names: vec![n] };
-        work.extend(t.descendants(only_below.unwrap_or(NodeId::TOP)).filter(|n| special(*n)).map(single));
+        // Windows updates only the entry through which a file was changed. If all names agree,
+        // none is out of date, and opening the file would only cost time.
+        work.extend(groups.into_iter().filter(|g| {
+            let first = g.names.first().copied().unwrap_or(NodeId::TOP);
+            special(first) || g.names.iter().any(|n| sizes(*n) != sizes(first))
+        }));
+        let skip = flag::DIR | flag::LINK | flag::CLOUD_ONLY | flag::EXCLUDED | flag::REMOVED | flag::HARD_LINK;
+        let single = t.descendants(only_below.unwrap_or(NodeId::TOP)).filter(|n| !t.has(*n, skip) && special(*n));
+        work.extend(single.map(|n| LinkGroup { names: vec![n] }));
         // A name that is only online must not be opened.
         work.retain(|g| !g.names.iter().any(|n| t.has(*n, flag::CLOUD_ONLY)));
-        thread_count(&t, options)
+        let n = thread_count(&t, options);
+        // Opening files mostly waits for the disk, so more threads help even on few processors.
+        if options.threads.is_none() && n >= 4 { n.max(16) } else { n }
     };
     let next = AtomicUsize::new(0);
     let failed = AtomicU64::new(0);

@@ -99,7 +99,8 @@ fn human(bytes: u64) -> String {
         v /= 1024.0;
         unit += 1;
     }
-    format!("{v:.1} {}", UNITS[unit])
+    // One decimal of a terabyte would hide 50 GB.
+    if unit >= 3 { format!("{v:.3} {}", UNITS[unit]) } else { format!("{v:.1} {}", UNITS[unit]) }
 }
 
 fn percent(part: u64, whole: u64) -> f64 {
@@ -222,7 +223,9 @@ fn print(t: &Tree, s: &ScanSummary, a: &ScanArgs, mode: SizeMode) -> std::io::Re
         writeln!(out, "{:>12}  {}", human(t.size(n, mode)), t.path(n))?;
     }
 
-    for b in stats::drive_balance(t) {
+    // After a cancel most of the disk was simply not scanned yet, so the check would mislead.
+    let balance = if s.cancelled { Vec::new() } else { stats::drive_balance(t) };
+    for b in balance {
         writeln!(out, "\nCheck of {}", b.drive)?;
         writeln!(out, "{:>12}  used according to Windows", human(b.used))?;
         writeln!(out, "{:>12}  found in files", human(b.found))?;

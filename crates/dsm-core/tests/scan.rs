@@ -200,6 +200,15 @@ fn hard_links_count_once_with_the_true_size() {
 }
 
 #[test]
+fn hard_links_that_agree_are_not_opened() {
+    let d = FakeDisk::new();
+    d.file(r"C:\one", 9000, 7).file(r"C:\two", 9000, 7);
+    let r = scan(d);
+    assert!(r.disk.probed.lock().unwrap().is_empty());
+    assert_eq!(r.tree.read().unwrap().totals(NodeId::TOP).logical, 9000);
+}
+
+#[test]
 fn ids_are_ignored_where_they_are_unreliable() {
     let d = FakeDisk { fs: "FAT32", ..Default::default() };
     d.file(r"C:\one", 10, 7).file(r"C:\two", 10, 7);

@@ -71,6 +71,7 @@ pub struct Report<'a> {
     pub complete: bool,
     pub seconds: f64,
     pub roots: Vec<RootReport<'a>>,
+    /// Empty after a cancelled scan, because there is nothing to compare.
     pub drives: Vec<DriveBalance>,
     pub categories: BTreeMap<Category, CategoryStat>,
     pub types: Vec<TypeStat>,
@@ -104,7 +105,7 @@ impl<'a> Report<'a> {
                 .roots()
                 .map(|(n, r)| RootReport { path: r.path.to_string(), totals: t.totals(n), volume: &r.volume })
                 .collect(),
-            drives: stats::drive_balance(t),
+            drives: if summary.cancelled { Vec::new() } else { stats::drive_balance(t) },
             categories: stats::categories(&types),
             types,
             largest_files: stats::largest_files(t, NodeId::TOP, mode, largest)

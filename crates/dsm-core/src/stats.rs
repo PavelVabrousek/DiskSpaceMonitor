@@ -25,7 +25,8 @@ impl Category {
             "mp4" | "mkv" | "avi" | "mov" | "wmv" | "webm" | "m4v" | "mpg" | "mpeg" | "mts" | "m2ts" | "flv"
             | "3gp" | "vob" => Self::Video,
             "jpg" | "jpeg" | "png" | "gif" | "bmp" | "tif" | "tiff" | "webp" | "heic" | "heif" | "avif" | "svg"
-            | "ico" | "psd" | "raw" | "cr2" | "cr3" | "nef" | "arw" | "dng" | "orf" | "rw2" => Self::Images,
+            | "ico" | "psd" | "raw" | "cr2" | "cr3" | "fit" | "fits" | "fts" | "xisf" | "nef" | "arw" | "dng"
+            | "orf" | "rw2" => Self::Images,
             "mp3" | "wav" | "flac" | "aac" | "ogg" | "opus" | "m4a" | "wma" | "aiff" | "mid" => Self::Audio,
             "pdf" | "doc" | "docx" | "xls" | "xlsx" | "xlsm" | "ppt" | "pptx" | "odt" | "ods" | "odp" | "txt"
             | "rtf" | "md" | "epub" | "csv" | "one" | "pst" | "ost" | "msg" | "eml" => Self::Documents,
