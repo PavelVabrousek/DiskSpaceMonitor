@@ -11,6 +11,22 @@ pub struct Places {
     pub itself: Vec<WinPath>,
     /// The folder with the user profiles. Protects itself and each profile folder.
     pub profiles: Option<WinPath>,
+    /// Data of installed programs, besides the `AppData` folder of each profile.
+    pub app_data: Vec<WinPath>,
+    pub folders: Folders,
+}
+
+/// Folders of the current user and of Windows that the cleanup of known places starts from.
+#[derive(Clone, Debug, Default)]
+pub struct Folders {
+    pub profile: Option<WinPath>,
+    /// `AppData\Local`
+    pub local: Option<WinPath>,
+    /// `AppData\Roaming`
+    pub roaming: Option<WinPath>,
+    pub downloads: Option<WinPath>,
+    pub program_data: Option<WinPath>,
+    pub windows: Option<WinPath>,
 }
 
 /// Names directly on any drive that belong to Windows.
@@ -32,6 +48,26 @@ const ROOT_NAMES: [&str; 14] = [
 ];
 
 impl Places {
+    /// True for Windows, installed programs and everything inside them.
+    pub fn is_system(&self, path: &WinPath) -> bool {
+        let text = path.to_string().to_lowercase();
+        let first = text.split('\\').nth(1).unwrap_or_default();
+        ROOT_NAMES.contains(&first) || self.whole.iter().any(|w| path.is_within(w))
+    }
+
+    /// True for the folders in which programs keep their own data.
+    pub fn is_app_data(&self, path: &WinPath) -> bool {
+        let in_profile = || {
+            let users = self.profiles.as_ref()?;
+            let text = path.to_string();
+            let inside =
+                path.is_within(users).then(|| text.get(users.to_string().trim_end_matches('\\').len()..))??;
+            // The text starts with a separator: "\Ann\AppData".
+            inside.split('\\').nth(2).map(|n| n.eq_ignore_ascii_case("appdata"))
+        };
+        in_profile().unwrap_or(false) || self.app_data.iter().any(|a| path.is_within(a))
+    }
+
     /// True if the item, or something inside it, must stay.
     pub fn protects(&self, path: &WinPath) -> bool {
         let text = path.to_string().replace('/', "\\").to_lowercase();
@@ -92,6 +128,8 @@ mod tests {
             whole: v(&[r"C:\Windows", r"C:\Program Files"]),
             itself: v(&[r"C:\Users\Ann\Documents", r"C:\Users\Ann\AppData\Local"]),
             profiles: Some(r"C:\Users".into()),
+            app_data: v(&[r"C:\ProgramData"]),
+            ..Default::default()
         }
     }
 
@@ -124,6 +162,21 @@ mod tests {
         ] {
             assert!(places().protects(&p.into()), "{p}");
         }
+    }
+
+    #[test]
+    fn data_of_programs() {
+        for (p, yes) in [
+            (r"C:\Users\Ann\AppData", true),
+            (r"c:\users\Bob\appdata\Local\x", true),
+            (r"C:\ProgramData\x", true),
+            (r"C:\Users\Ann\Documents\AppData", false),
+            (r"D:\AppData", false),
+        ] {
+            assert_eq!(places().is_app_data(&p.into()), yes, "{p}");
+        }
+        assert!(places().is_system(&r"C:\Windows\x".into()) && places().is_system(&r"D:\$Recycle.Bin".into()));
+        assert!(!places().is_system(&r"C:\Users".into()) && !places().is_system(&r"C:\".into()));
     }
 
     #[test]

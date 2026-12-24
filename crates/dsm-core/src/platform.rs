@@ -59,6 +59,9 @@ pub struct RawEntry {
     pub modified: i64,
     /// Zero if the file system has none.
     pub file_id: u128,
+    /// The newest of all times the file system keeps, except the last access. An unpacked file
+    /// can have an old modified time although it was created a minute ago.
+    pub touched: i64,
 }
 
 impl RawEntry {
@@ -97,6 +100,37 @@ pub trait DirectoryReader: Send + Sync {
     /// Adds the folder's items to `out`. On error, items already added stay there.
     /// Stops early, without an error, once `cancelled` returns true.
     fn read_dir(&self, path: &WinPath, cancelled: &dyn Fn() -> bool, out: &mut Listing) -> Result<(), SysError>;
+}
+
+/// What other programs may do with a file while it is open here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Guard {
+    /// Everything.
+    None,
+    /// Only read. Fails if a program already has the file open for writing.
+    Unchanged,
+}
+
+/// Facts that show whether a file changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContentFacts {
+    pub logical: u64,
+    pub modified: i64,
+    /// Zero if the file system has none.
+    pub file_id: u128,
+}
+
+/// A file opened for reading. It stays open until this is dropped.
+pub trait OpenContent {
+    /// Asks the file system each time.
+    fn facts(&self) -> Result<ContentFacts, SysError>;
+    /// Returns 0 at the end of the file.
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize, SysError>;
+}
+
+/// Reads contents. Refuses links, folders and files that are only online.
+pub trait ContentReader: Send + Sync {
+    fn open_content(&self, path: &WinPath, guard: Guard) -> Result<Box<dyn OpenContent + '_>, SysError>;
 }
 
 /// Facts read through an open handle. More reliable than a folder entry.
@@ -179,6 +213,8 @@ pub struct ItemFacts {
     pub modified: i64,
     pub file_id: u128,
     pub links: u32,
+    /// As in [`RawEntry::touched`].
+    pub touched: i64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -232,4 +268,6 @@ pub trait Shell: Send + Sync {
     fn properties(&self, path: &WinPath) -> Result<(), SysError>;
     /// Asks the user for a folder. `None` if they cancelled.
     fn pick_folder(&self) -> Option<WinPath>;
+    /// Opens the page of the Windows settings that cleans up after updates.
+    fn storage_settings(&self) -> Result<(), SysError>;
 }

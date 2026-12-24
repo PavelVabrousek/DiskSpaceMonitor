@@ -69,6 +69,7 @@ fn facts(h: &Handle, path: &WinPath) -> Result<ItemFacts, SysError> {
         modified: basic.LastWriteTime,
         file_id: u128::from_le_bytes(id.FileId.Identifier),
         links: std.NumberOfLinks,
+        touched: basic.CreationTime.max(basic.LastWriteTime).max(basic.ChangeTime),
     })
 }
 
