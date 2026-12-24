@@ -1,0 +1,10 @@
+[licenses]
+allow = ["MIT", "Apache-2.0", "Unlicense", "BSD-3-Clause", "CC0-1.0", "Unicode-3.0", "Zlib"]
+
+[bans]
+# The app makes no network requests, so nothing that could make them may be added.
+deny = [
+  { crate = "reqwest" }, { crate = "ureq" }, { crate = "hyper" }, { crate = "curl" },
+  { crate = "attohttpc" }, { crate = "isahc" }, { crate = "rustls" }, { crate = "native-tls" },
+  { crate = "tokio" },
+]
