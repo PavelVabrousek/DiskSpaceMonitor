@@ -48,15 +48,14 @@ fn facts(h: &Handle, path: &WinPath) -> Result<ItemFacts, SysError> {
     let std: FILE_STANDARD_INFO = unsafe { h.info(FileStandardInfo) }.map_err(fail)?;
     // SAFETY: as above.
     let basic: FILE_BASIC_INFO = unsafe { h.info(FileBasicInfo) }.map_err(fail)?;
-    // SAFETY: as above.
-    let tag: FILE_ATTRIBUTE_TAG_INFO = unsafe { h.info(FileAttributeTagInfo) }.map_err(fail)?;
+    let (attributes, reparse_tag) = h.kind().map_err(fail)?;
     // Not every file system has IDs. The other facts are compared in any case.
     // SAFETY: as above.
     let id: FILE_ID_INFO = unsafe { h.info(FileIdInfo) }.unwrap_or_default();
     Ok(ItemFacts {
         real_path: h.real_path().map_err(fail)?,
-        attributes: basic.FileAttributes,
-        reparse_tag: tag.ReparseTag,
+        attributes,
+        reparse_tag,
         logical: u64::try_from(std.EndOfFile).unwrap_or(0),
         modified: basic.LastWriteTime,
         file_id: u128::from_le_bytes(id.FileId.Identifier),
