@@ -208,6 +208,7 @@ impl Remover for Disk {
             file_id: 0,
             links: 1,
             touched: self.time(days),
+            created: self.time(days),
         };
         Ok(Box::new(Held(self, p, facts)))
     }
@@ -230,6 +231,9 @@ impl OpenContent for Open<'_> {
             buf[..id.len()].copy_from_slice(id.as_bytes());
         }
         Ok(n)
+    }
+    fn has_extra_data(&self) -> Result<bool, SysError> {
+        Ok(false)
     }
 }
 
@@ -270,6 +274,9 @@ impl VolumeProvider for Disk {
             serial: total_gb,
             seek_penalty: Some(false),
             file_table: Some(400 * MB),
+            cluster: 4096,
+            disk: Some(total_gb as u32),
+            external: false,
         };
         vec![drive(r"C:\", "System", 96, 18), drive(r"D:\", "Photos", 2000, 1240), drive(r"G:\", "Cloud", 96, 18)]
     }

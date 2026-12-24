@@ -94,6 +94,19 @@ impl WinPath {
         p
     }
 
+    /// The last part of the path.
+    pub fn name(&self) -> &[u8] {
+        self.0.rsplit(|c| *c == b'\\').next().unwrap_or_default()
+    }
+
+    /// The folder around the item. `None` for something without a separator.
+    pub fn parent(&self) -> Option<Self> {
+        let at = self.0.iter().rposition(|c| *c == b'\\')?;
+        // `C:\` keeps its separator.
+        let end = if at == 2 && self.0.get(1) == Some(&b':') { 3 } else { at };
+        (end < self.0.len()).then(|| Self(self.0[..end].to_vec()))
+    }
+
     /// True if `self` is `other` or lies inside it. Ignores letter case, as Windows does.
     pub fn is_within(&self, other: &Self) -> bool {
         let fold = |p: &Self| {
@@ -142,6 +155,15 @@ mod tests {
             encode_wide(units.iter().copied(), &mut bytes);
             assert_eq!(decode_wide(&bytes), units);
         }
+    }
+
+    #[test]
+    fn parents() {
+        for (p, up) in [(r"C:\a", r"C:\"), (r"C:\a\b", r"C:\a"), (r"\\s\d\x", r"\\s\d")] {
+            assert_eq!(WinPath::from(p).parent(), Some(up.into()));
+        }
+        assert_eq!(WinPath::from(r"C:\").parent(), None);
+        assert_eq!(WinPath::from(r"C:\a\b.txt").name(), b"b.txt");
     }
 
     #[test]

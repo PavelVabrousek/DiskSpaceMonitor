@@ -59,6 +59,21 @@ impl Handle {
         Ok(Self(h))
     }
 
+    /// # Safety
+    /// The handle must be open, and nothing else may close it.
+    pub unsafe fn from_raw(h: HANDLE) -> Self {
+        Self(h)
+    }
+
+    /// Writes one fixed-size information structure.
+    ///
+    /// # Safety
+    /// `T` must be the structure Windows documents for `class`.
+    pub unsafe fn set_info<T>(&self, class: FILE_INFO_BY_HANDLE_CLASS, value: &T) -> windows::core::Result<()> {
+        // SAFETY: the pointer and the size describe `value`; the caller guarantees the type.
+        unsafe { SetFileInformationByHandle(self.0, class, (&raw const *value).cast(), size_of::<T>() as u32) }
+    }
+
     pub fn raw(&self) -> HANDLE {
         self.0
     }

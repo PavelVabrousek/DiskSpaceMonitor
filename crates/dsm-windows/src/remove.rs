@@ -34,20 +34,12 @@ pub fn hold(path: &WinPath, purpose: Purpose) -> Result<Held, SysError> {
     };
     let handle = Handle::open_shared(&verbatim(path), access, share, flags).map_err(fail)?;
     let facts = facts(&handle, path)?;
-    let parent = (purpose == Purpose::Recycle).then(|| parent(&facts.real_path)).flatten().and_then(|p| {
+    let parent = (purpose == Purpose::Recycle).then(|| facts.real_path.parent()).flatten().and_then(|p| {
         let share = FILE_SHARE_READ | FILE_SHARE_WRITE;
         // Without this the item is still protected itself, so a refusal is not an error.
         Handle::open_shared(&verbatim(&p), FILE_LIST_DIRECTORY.0, share, flags).ok()
     });
     Ok(Held { handle, path: path.clone(), facts, _parent: parent })
-}
-
-fn parent(path: &WinPath) -> Option<WinPath> {
-    let b = path.as_bytes();
-    let at = b.iter().rposition(|c| *c == b'\\')?;
-    // `C:\` keeps its separator.
-    let end = if at == 2 && b.get(1) == Some(&b':') { 3 } else { at };
-    Some(WinPath::from_bytes(b[..end].to_vec()))
 }
 
 fn facts(h: &Handle, path: &WinPath) -> Result<ItemFacts, SysError> {
@@ -69,6 +61,7 @@ fn facts(h: &Handle, path: &WinPath) -> Result<ItemFacts, SysError> {
         modified: basic.LastWriteTime,
         file_id: u128::from_le_bytes(id.FileId.Identifier),
         links: std.NumberOfLinks,
+        created: basic.CreationTime,
         touched: basic.CreationTime.max(basic.LastWriteTime).max(basic.ChangeTime),
     })
 }
@@ -288,16 +281,4 @@ pub fn empty_bin(root: &str, _: &Permit) -> Result<(), SysError> {
     on_shell_thread(|| unsafe { SHEmptyRecycleBinW(None, PCWSTR(p.as_ptr()), flags) })
         .ok_or_else(|| fail(0))?
         .map_err(|e| error("empty Recycle Bin", &path, &e))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parents() {
-        for (p, up) in [(r"C:\a", r"C:\"), (r"C:\a\b", r"C:\a"), (r"\\s\d\x", r"\\s\d")] {
-            assert_eq!(parent(&p.into()), Some(up.into()));
-        }
-    }
 }

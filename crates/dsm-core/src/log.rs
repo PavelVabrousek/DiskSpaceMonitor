@@ -27,6 +27,9 @@ pub enum Kind {
     Recycle,
     Delete,
     EmptyRecycleBin,
+    /// The path is the folder of the backup.
+    Backup,
+    Restore,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

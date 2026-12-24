@@ -20,14 +20,32 @@ pub fn open(path: &WinPath, guard: Guard) -> Result<Content, SysError> {
     let fail = |e: windows::core::Error| error("open to compare", path, &e);
     let access = FILE_READ_ATTRIBUTES.0 | FILE_READ_DATA.0;
     let handle = Handle::open_shared(&verbatim(path), access, share, flags).map_err(fail)?;
-    // SAFETY: structure and class belong together according to the Windows documentation.
-    let tag: FILE_ATTRIBUTE_TAG_INFO = unsafe { handle.info(FileAttributeTagInfo) }.map_err(fail)?;
-    let e = RawEntry { attributes: tag.FileAttributes, reparse_tag: tag.ReparseTag, ..Default::default() };
-    if e.is_dir() || e.is_link() || e.is_cloud_only() {
-        // 50: not supported. It may have been an ordinary file when it was scanned.
-        return Err(SysError { operation: "open to compare", path: path.to_string(), code: 50 });
+    Content::new(handle, path)
+}
+
+impl Content {
+    /// Fails for everything but an ordinary file.
+    pub fn new(handle: Handle, path: &WinPath) -> Result<Self, SysError> {
+        let fail = |e: windows::core::Error| error("open to compare", path, &e);
+        // SAFETY: structure and class belong together according to the Windows documentation.
+        let tag: FILE_ATTRIBUTE_TAG_INFO = unsafe { handle.info(FileAttributeTagInfo) }.map_err(fail)?;
+        let e = RawEntry { attributes: tag.FileAttributes, reparse_tag: tag.ReparseTag, ..Default::default() };
+        if e.is_dir() || e.is_link() || e.is_cloud_only() {
+            // 50: not supported. It may have been an ordinary file when it was scanned.
+            return Err(SysError { operation: "open to compare", path: path.to_string(), code: 50 });
+        }
+        Ok(Self { handle, path: path.clone() })
     }
-    Ok(Content { handle, path: path.clone() })
+
+    pub fn handle(&self) -> &Handle {
+        &self.handle
+    }
+}
+
+/// Data streams that Windows, browsers and Dropbox add as marks. Losing them does no harm.
+fn is_mark(name: &str) -> bool {
+    // The first one is the ordinary contents.
+    ["", "zone.identifier", "smartscreen"].contains(&name) || name.starts_with("com.dropbox.")
 }
 
 impl OpenContent for Content {
@@ -62,5 +80,70 @@ impl OpenContent for Content {
             Err(e) if e.code == 38 => Ok(0),
             Err(e) => Err(e),
         }
+    }
+
+    fn has_extra_data(&self) -> Result<bool, SysError> {
+        let mut memory = vec![0u64; 512];
+        loop {
+            let size = size_of_val(&memory[..]);
+            // SAFETY: the memory is writable for `size` bytes and aligned for the structure.
+            let r = unsafe {
+                let at = memory.as_mut_ptr().cast();
+                GetFileInformationByHandleEx(self.handle.raw(), FileStreamInfo, at, size as u32)
+            };
+            match r.map_err(|e| error("read data streams", &self.path, &e)) {
+                Ok(()) => break,
+                // 234: more data.
+                Err(e) if matches!(e.code, 234 | 122 | 24) && size < 1 << 20 => memory.resize(memory.len() * 4, 0),
+                // The file system has no streams.
+                Err(e) if matches!(e.code, 1 | 38 | 50 | 87) => return Ok(false),
+                Err(e) => return Err(e),
+            }
+        }
+        let bytes: Vec<u8> = memory.iter().flat_map(|x| x.to_ne_bytes()).collect();
+        Ok(stream_names(&bytes).iter().any(|n| !is_mark(n)))
+    }
+}
+
+/// Names from a list of `FILE_STREAM_INFO`, without colons and type, in small letters.
+fn stream_names(list: &[u8]) -> Vec<String> {
+    let number =
+        |at: usize| list.get(at..at + 4).and_then(|b| b.try_into().ok()).map_or(0, |b| u32::from_le_bytes(b) as usize);
+    let mut names = Vec::new();
+    let mut at = 0;
+    loop {
+        // Next entry, length of the name, two sizes of 8 bytes, name such as ":x:$DATA".
+        let (next, length) = (number(at), number(at + 4));
+        let name = list.get(at + 24..at + 24 + length).unwrap_or_default();
+        let units: Vec<u16> = name.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+        let name = String::from_utf16_lossy(&units).to_lowercase();
+        names.push(name.split(':').nth(1).unwrap_or_default().to_owned());
+        if next == 0 {
+            return names;
+        }
+        at += next;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streams() {
+        let entry = |name: &str, last: bool| {
+            let name: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let size = (24 + name.len()).next_multiple_of(8);
+            let mut b = (if last { 0 } else { size as u32 }).to_le_bytes().to_vec();
+            b.extend((name.len() as u32).to_le_bytes());
+            b.extend([0; 16]);
+            b.extend(name);
+            b.resize(size, 0);
+            b
+        };
+        let list = [entry("::$DATA", false), entry(":Zone.Identifier:$DATA", false), entry(":mine:$DATA", true)];
+        assert_eq!(stream_names(&list.concat()), ["", "zone.identifier", "mine"]);
+        assert_eq!(stream_names(&[]), [""]);
+        assert!(is_mark("") && is_mark("zone.identifier") && !is_mark("mine"));
     }
 }

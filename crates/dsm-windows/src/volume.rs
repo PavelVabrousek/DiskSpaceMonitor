@@ -42,6 +42,9 @@ fn volume_info(root: &str) -> windows::core::Result<VolumeInfo> {
         6 => DriveKind::RamDisk,
         _ => DriveKind::Unknown,
     };
+    let (mut sectors, mut bytes) = (0, 0);
+    // SAFETY: as above. If it fails, the size stays zero, which means unknown.
+    let _ = unsafe { GetDiskFreeSpaceW(p, Some(&mut sectors), Some(&mut bytes), None, None) };
     let file_system = until_nul(&fs);
     let device = matches!(kind, DriveKind::Fixed | DriveKind::Removable).then(|| device_of(root)).flatten();
     Ok(VolumeInfo {
@@ -54,6 +57,9 @@ fn volume_info(root: &str) -> windows::core::Result<VolumeInfo> {
         seek_penalty: device.as_ref().and_then(seek_penalty),
         file_table: (file_system == "NTFS").then(|| file_table(root, device.as_ref())).flatten(),
         file_system,
+        cluster: u64::from(sectors) * u64::from(bytes),
+        disk: device.as_ref().and_then(disk_number),
+        external: kind == DriveKind::Removable || device.as_ref().is_some_and(is_external),
     })
 }
 
@@ -104,6 +110,24 @@ fn seek_penalty(h: &Handle) -> Option<bool> {
     let mut out = [0u64; 2];
     let got = query(h, IOCTL_STORAGE_QUERY_PROPERTY, &[SEEK_PENALTY_PROPERTY, 0, 0], &mut out)?;
     (got >= 9).then_some(out[1] & 0xFF != 0)
+}
+
+/// The number of the physical disk. Fails for a volume that spans several.
+fn disk_number(h: &Handle) -> Option<u32> {
+    const IOCTL_STORAGE_GET_DEVICE_NUMBER: u32 = 0x002D_1080;
+    // Answer: device type, device number, partition number (4 bytes each).
+    let mut out = [0u64; 2];
+    let got = query(h, IOCTL_STORAGE_GET_DEVICE_NUMBER, &[], &mut out)?;
+    (got >= 12).then_some((out[0] >> 32) as u32)
+}
+
+/// True for USB, FireWire and memory cards. Windows calls large USB drives "fixed".
+fn is_external(h: &Handle) -> bool {
+    const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+    // BusType is at byte 28 of STORAGE_DEVICE_DESCRIPTOR, and the property has number 0.
+    let mut out = [0u64; 128];
+    let got = query(h, IOCTL_STORAGE_QUERY_PROPERTY, &[0, 0, 0], &mut out).unwrap_or(0);
+    got >= 32 && matches!(out[3] >> 32, 4 | 7 | 12 | 13)
 }
 
 fn file_table(root: &str, device: Option<&Handle>) -> Option<u64> {

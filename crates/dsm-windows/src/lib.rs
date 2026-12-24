@@ -1,7 +1,8 @@
 //! Windows implementation of the interfaces in `dsm_core::platform`.
 //!
 //! All `unsafe` code of the project belongs in this crate, in small functions that state why
-//! they are sound. Only `remove.rs` changes files, and only with a permit of the core.
+//! they are sound. Only `remove.rs` removes files, and only with a permit of the core. `write.rs`
+//! creates new ones.
 #![cfg(windows)]
 #![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
 
@@ -14,6 +15,7 @@ mod remove;
 mod shell;
 pub use shell::show_error;
 mod volume;
+mod write;
 
 pub use places::{log_path, places};
 pub use process::{cancel_on_ctrl_c, show_cloud_placeholders};
@@ -57,6 +59,28 @@ impl VolumeProvider for Windows {
 impl Remover for Windows {
     fn hold(&self, path: &WinPath, purpose: Purpose) -> Result<Box<dyn HeldItem + '_>, SysError> {
         Ok(Box::new(remove::hold(path, purpose)?))
+    }
+}
+
+impl Writer for Windows {
+    fn create_folder(&self, path: &WinPath) -> Result<bool, SysError> {
+        write::create_folder(path)
+    }
+
+    fn create_part<'a>(&'a self, path: &WinPath) -> Result<Box<dyn NewFile<'a> + 'a>, SysError> {
+        Ok(Box::new(write::create_part(path)?))
+    }
+
+    fn stamp_folder(&self, path: &WinPath, stamp: &Stamp) -> Result<(), SysError> {
+        write::stamp_folder(path, stamp)
+    }
+
+    fn append(&self, path: &WinPath, data: &[u8]) -> Result<(), SysError> {
+        write::append(path, data)
+    }
+
+    fn open_direct(&self, path: &WinPath) -> Result<Box<dyn OpenContent + '_>, SysError> {
+        Ok(Box::new(write::open_direct(path)?))
     }
 }
 

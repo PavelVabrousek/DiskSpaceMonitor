@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+pub mod backup;
 mod kept;
 pub mod known;
 
@@ -47,6 +48,14 @@ pub enum Problem {
     Shielded,
     /// The program that owns these files is running.
     Running,
+    /// Has data streams that a copy does not include.
+    ExtraData,
+    /// A link inside a folder. Backups do not include links.
+    LinkNotCopied,
+    /// Read back from the drive, the copy was not the same as the original.
+    BadCopy,
+    /// The copy in the backup is gone or was changed.
+    CopyMissing,
     /// The action log could not be written, so nothing was touched.
     Log(String),
     System(SysError),
@@ -66,6 +75,10 @@ impl fmt::Display for Problem {
             Self::AllCopies => "every copy of a duplicate file would go; clear the duplicate search to allow this",
             Self::Shielded => "in a folder whose copies you protected",
             Self::Running => "the program is running; close it first",
+            Self::ExtraData => "has additional data streams that a backup does not include",
+            Self::LinkNotCopied => "a link, which a backup does not include",
+            Self::BadCopy => "the copy was not the same when it was read back from the drive",
+            Self::CopyMissing => "its copy in the backup is missing or was changed",
             Self::Log(e) => return write!(f, "the action log could not be written: {e}"),
             // 32: open in another program. 33: a part is locked.
             Self::System(e) if matches!(e.code, 32 | 33) => "in use by another program",
@@ -249,6 +262,8 @@ struct Linked {
 struct Inside {
     path: WinPath,
     expected: Expected,
+    /// Length of the contents, also where `expected` does not rely on it.
+    size: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -265,6 +280,8 @@ pub struct PlanItem {
     pub freed: u64,
     /// The item belongs to a cloud folder, so removing it also removes the online copy.
     pub synced: bool,
+    /// Files that Windows stores encrypted for this user. Copies would not be encrypted.
+    pub encrypted: u64,
     pub problem: Option<Problem>,
     expected: Expected,
     /// Folders come before their contents.
@@ -311,12 +328,100 @@ impl DraftPlan {
         Self { items }
     }
 
+    /// A plan for items that no scan covers, such as those of an interrupted backup. Items
+    /// that are gone are left out. `None` if cancelled.
+    pub fn from_disk(paths: &[WinPath], tools: &Tools<'_>, cancel: &CancelToken) -> Option<Self> {
+        let mut items = Vec::new();
+        for p in paths {
+            if let Ok(held) = tools.remover.hold(p, Purpose::Look) {
+                items.push(Self::read(p, held.facts(), tools, cancel));
+            }
+            if cancel.is_cancelled() {
+                return None;
+            }
+        }
+        Some(Self { items })
+    }
+
+    fn read(path: &WinPath, facts: &ItemFacts, tools: &Tools<'_>, cancel: &CancelToken) -> PlanItem {
+        let raw = |attributes, reparse_tag| RawEntry { attributes, reparse_tag, ..Default::default() };
+        let top = raw(facts.attributes, facts.reparse_tag);
+        let mut item = PlanItem {
+            node: NodeId::TOP,
+            path: path.clone(),
+            is_dir: top.is_dir(),
+            files: 0,
+            allocated: 0,
+            logical: 0,
+            freed: 0,
+            synced: false,
+            encrypted: 0,
+            problem: None,
+            expected: Expected {
+                is_dir: top.is_dir(),
+                is_link: top.is_link(),
+                size: Some(facts.logical),
+                modified: facts.modified,
+                file_id: facts.file_id,
+            },
+            inside: Vec::new(),
+            volume: String::from_utf8_lossy(path.as_bytes().get(..3).unwrap_or_default()).into_owned(),
+            linked: Vec::new(),
+            kept: None,
+        };
+        let count = |item: &mut PlanItem, e: &RawEntry, p: &WinPath| {
+            if e.is_cloud_only() {
+                item.problem.get_or_insert(Problem::CloudOnly);
+            }
+            item.synced |= !e.is_link() && e.attributes & ATTR_REPARSE != 0;
+            if !e.is_dir() && !e.is_link() {
+                item.files += 1;
+                item.encrypted += u64::from(e.attributes & ATTR_ENCRYPTED != 0);
+                item.logical += e.logical;
+                item.allocated += e.allocated;
+                let (file_id, allocated) = (e.file_id, e.allocated);
+                item.linked.push(Linked { path: p.clone(), file_id, allocated, counted: allocated });
+            }
+        };
+        let allocated = tools.platform.probe(path).map_or(0, |f| f.allocated);
+        count(&mut item, &RawEntry { logical: facts.logical, allocated, file_id: facts.file_id, ..top.clone() }, path);
+        if tools.places.protects(&facts.real_path) || tools.places.protects(path) {
+            item.problem = Some(Problem::Protected);
+        } else if top.is_link() {
+            item.problem = Some(Problem::Link);
+        }
+        let mut folders = if top.is_dir() && item.problem.is_none() { vec![path.clone()] } else { Vec::new() };
+        while let Some(folder) = folders.pop() {
+            let mut list = Listing::default();
+            if tools.platform.read_dir(&folder, &|| cancel.is_cancelled(), &mut list).is_err() {
+                item.problem.get_or_insert(Problem::NotFullyScanned);
+            }
+            for e in &list.entries {
+                let p = folder.join(list.name(e));
+                count(&mut item, e, &p);
+                if e.is_dir() && !e.is_link() && !e.is_cloud_only() {
+                    folders.push(p.clone());
+                }
+                let expected = Expected {
+                    is_dir: e.is_dir(),
+                    is_link: e.is_link(),
+                    size: Some(e.logical),
+                    modified: e.modified,
+                    file_id: e.file_id,
+                };
+                item.inside.push(Inside { path: p, expected, size: e.logical });
+            }
+        }
+        item.freed = item.allocated;
+        item
+    }
+
     fn item(t: &Tree, places: &Places, n: NodeId) -> PlanItem {
         let mut problem = first_look(t, places, n);
         let mut inside = Vec::new();
         let mut linked = Vec::new();
         let mut synced = false;
-        let mut files = 0;
+        let (mut files, mut encrypted) = (0, 0);
         let whole_volume = t.root_of(n).is_some_and(|r| r.is_volume_root);
         let mut look = |x: NodeId, path: &WinPath| {
             let f = t.flags(x);
@@ -330,6 +435,7 @@ impl DraftPlan {
             synced |= f & flag::LINK == 0 && t.attributes(x) & ATTR_REPARSE != 0;
             if f & (flag::DIR | flag::LINK) == 0 {
                 files += 1;
+                encrypted += u64::from(t.attributes(x) & ATTR_ENCRYPTED != 0);
                 // A scan of a single folder cannot know whether a file has names elsewhere.
                 if f & flag::HARD_LINK != 0 || !whole_volume {
                     let allocated = t.own_allocated(x);
@@ -349,7 +455,7 @@ impl DraftPlan {
             if t.has(x, flag::DIR) {
                 paths.insert(x, p.clone());
             }
-            inside.push(Inside { path: p, expected: Expected::of(t, x) });
+            inside.push(Inside { path: p, expected: Expected::of(t, x), size: t.own_size(x) });
         }
         let allocated = t.size(n, SizeMode::Allocated);
         PlanItem {
@@ -360,6 +466,7 @@ impl DraftPlan {
             logical: t.size(n, SizeMode::Logical),
             freed: allocated,
             synced,
+            encrypted,
             problem,
             expected: Expected::of(t, n),
             inside,
@@ -582,42 +689,14 @@ pub fn run(
     progress: &CleanupProgress,
     cancel: &CancelToken,
 ) -> CleanupReport {
-    let kind = match plan.method {
-        Method::Recycle => Kind::Recycle,
-        Method::Delete => Kind::Delete,
-    };
-    let mut volumes: Vec<&str> = plan.items.iter().map(|i| i.volume.as_str()).collect();
-    volumes.sort_unstable();
-    volumes.dedup();
-    let free = || -> i64 {
-        let one = |v: &&str| tools.platform.resolve_root(&WinPath::from(*v)).map_or(0, |r| r.volume.free as i64);
-        volumes.iter().map(one).sum()
-    };
+    let free = || free_on(&plan.items, tools);
     let before = free();
     let mut results = Vec::new();
     for i in &plan.items {
         if cancel.is_cancelled() {
             break;
         }
-        let text = i.path.to_string();
-        let stop;
-        let outcome = match log.write(kind, Event::Start, &text, i.allocated, String::new()) {
-            Err(e) => {
-                stop = true;
-                Outcome::Skipped(Problem::Log(e.to_string()))
-            }
-            Ok(()) => {
-                let outcome = remove(i, plan.method, tools);
-                let (event, message) = match &outcome {
-                    Outcome::Removed => (Event::Done, String::new()),
-                    Outcome::Partly(left) => (Event::Partly, describe(left)),
-                    Outcome::Skipped(p) => (Event::Skipped, p.to_string()),
-                };
-                // Without a log, going on would leave no trace of what was removed.
-                stop = log.write(kind, event, &text, i.allocated, message).is_err();
-                outcome
-            }
-        };
+        let (outcome, stop) = remove_and_log(i, plan.method, tools, log);
         if outcome == Outcome::Removed {
             progress.bytes.fetch_add(i.allocated, Relaxed);
         }
@@ -633,6 +712,36 @@ pub fn run(
         results,
         free_change: free() - before,
     }
+}
+
+/// Free space on all drives that hold the items.
+fn free_on(items: &[PlanItem], tools: &Tools<'_>) -> i64 {
+    let mut volumes: Vec<&str> = items.iter().map(|i| i.volume.as_str()).collect();
+    volumes.sort_unstable();
+    volumes.dedup();
+    let one = |v: &str| tools.platform.resolve_root(&WinPath::from(v)).map_or(0, |r| r.volume.free as i64);
+    volumes.into_iter().map(one).sum()
+}
+
+/// Removes one item. The second value is true if the log failed, so nothing else may go.
+fn remove_and_log(i: &PlanItem, method: Method, tools: &Tools<'_>, log: &mut ActionLog) -> (Outcome, bool) {
+    let kind = match method {
+        Method::Recycle => Kind::Recycle,
+        Method::Delete => Kind::Delete,
+    };
+    let text = i.path.to_string();
+    if let Err(e) = log.write(kind, Event::Start, &text, i.allocated, String::new()) {
+        return (Outcome::Skipped(Problem::Log(e.to_string())), true);
+    }
+    let outcome = remove(i, method, tools);
+    let (event, message) = match &outcome {
+        Outcome::Removed => (Event::Done, String::new()),
+        Outcome::Partly(left) => (Event::Partly, describe(left)),
+        Outcome::Skipped(p) => (Event::Skipped, p.to_string()),
+    };
+    // Without a log, going on would leave no trace of what was removed.
+    let stop = log.write(kind, event, &text, i.allocated, message).is_err();
+    (outcome, stop)
 }
 
 fn describe(left: &[(WinPath, Problem)]) -> String {
