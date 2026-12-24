@@ -6,9 +6,8 @@ use crate::shell::{on_shell_thread, text};
 use dsm_core::cleanup::Permit;
 use dsm_core::path::WinPath;
 use dsm_core::platform::*;
-use std::cell::Cell;
 use std::mem::size_of;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex, PoisonError};
 use windows::Win32::Foundation::E_ABORT;
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Com::*;
@@ -85,9 +84,11 @@ impl HeldItem for Held {
     fn delete(&self, _: &Permit) -> Result<(), SysError> {
         let fail = |e: windows::core::Error| error("delete", &self.path, &e);
         let new = FILE_DISPOSITION_INFO_EX {
-            Flags: FILE_DISPOSITION_FLAG_DELETE
-                | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
-                | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+            Flags: FILE_DISPOSITION_INFO_EX_FLAGS(
+                FILE_DISPOSITION_FLAG_DELETE.0
+                    | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0
+                    | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE.0,
+            ),
         };
         // SAFETY: the structure belongs to the class, and the size is its size.
         let r = unsafe {
@@ -104,7 +105,7 @@ impl HeldItem for Held {
         if !matches!(e.code, 1 | 50 | 87) {
             return Err(e);
         }
-        let old = FILE_DISPOSITION_INFO { DeleteFile: true };
+        let old = FILE_DISPOSITION_INFO { DeleteFile: 1 };
         // SAFETY: as above.
         unsafe {
             SetFileInformationByHandle(
@@ -126,7 +127,13 @@ struct Seen {
 
 /// Stops the operation unless Windows says it will use the Recycle Bin.
 #[implement(IFileOperationProgressSink)]
-struct Sink(Rc<Cell<Seen>>);
+struct Sink(Arc<Mutex<Seen>>);
+
+fn look(seen: &Mutex<Seen>, f: impl FnOnce(&mut Seen)) -> Seen {
+    let mut s = seen.lock().unwrap_or_else(PoisonError::into_inner);
+    f(&mut s);
+    *s
+}
 
 #[allow(non_snake_case)]
 impl IFileOperationProgressSink_Impl for Sink_Impl {
@@ -134,11 +141,11 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         if flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 != 0 {
             return Ok(());
         }
-        self.0.set(Seen { refused: true, ..self.0.get() });
+        look(&self.0, |s| s.refused = true);
         Err(E_ABORT.into())
     }
     fn PostDeleteItem(&self, _: u32, _: Ref<IShellItem>, hr: HRESULT, _: Ref<IShellItem>) -> WinResult<()> {
-        self.0.set(Seen { result: Some(hr), ..self.0.get() });
+        look(&self.0, |s| s.result = Some(hr));
         Ok(())
     }
 
@@ -216,7 +223,7 @@ fn recycle(path: &WinPath) -> Result<(), RecycleError> {
     const NAME: &str = "move to Recycle Bin";
     let p = text(path);
     let done = on_shell_thread(|| {
-        let seen = Rc::new(Cell::new(Seen::default()));
+        let seen = Arc::new(Mutex::new(Seen::default()));
         let run = || -> WinResult<()> {
             // SAFETY: COM is ready on this thread, and `p` ends with NUL and outlives the calls.
             unsafe {
@@ -240,7 +247,7 @@ fn recycle(path: &WinPath) -> Result<(), RecycleError> {
             }
         };
         let r = run();
-        (seen.get(), r)
+        (look(&seen, |_| ()), r)
     });
     let failed = |code| RecycleError::System(SysError { operation: NAME, path: path.to_string(), code });
     match done {
