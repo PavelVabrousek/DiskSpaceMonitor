@@ -415,9 +415,9 @@ impl Walk<'_> {
             for e in &l.entries {
                 let path = folder.join(l.name(e));
                 u.files += u64::from(!e.is_dir());
-                if e.is_link() || e.is_cloud_only() || !self.is_old(e) {
-                    u.stays = true;
-                } else if e.is_dir() {
+                let foreign = e.is_link() || e.is_cloud_only();
+                u.stays |= foreign || !self.is_old(e);
+                if e.is_dir() && !foreign {
                     stack.push(path.clone());
                 }
                 u.items.push(found(path, e));

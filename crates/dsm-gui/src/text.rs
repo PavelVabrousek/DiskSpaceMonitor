@@ -141,8 +141,7 @@ pub const MIN_SIZES: [(&str, u64); 5] = [
     ("Over 100 MB", 100 << 20),
 ];
 pub const APP_DATA: &str = "Also program data";
-pub const APP_DATA_HINT: &str =
-    "Programs often need every copy of their own files. Windows and Program Files are never searched.";
+pub const APP_DATA_HINT: &str = "AppData, and folders of development tools such as .git or node_modules. Programs often need every copy of their own files. Windows and Program Files are never searched.";
 /// What counts as a large old file.
 pub const LARGE: u64 = 100 << 20;
 pub const BIN_ABOUT: &str = "Files you deleted. They use space until the Recycle Bin is emptied.";

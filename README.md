@@ -34,7 +34,7 @@ What the app guarantees:
 
 The page "Free up space" shows cards with a risk label. Nothing is selected in advance.
 
-- **Duplicates** are files or folders whose complete contents were read and are the same. Same names, sizes or dates are never enough. Choose copies yourself, or keep the newest, the oldest or those in one folder. Copies in a folder you protect are never selected.
+- **Duplicates** are files or folders whose complete contents were read and are the same. Same names, sizes or dates are never enough. The data of programs and folders of development tools, such as `.git`, are left out unless you include them. Choose copies yourself, or keep the newest, the oldest or those in one folder. Copies in a folder you protect are never selected.
 - **One copy always stays.** The app refuses to select the last one. While a duplicate is removed, the copy that stays is checked again and held open, so nothing can change or delete it.
 - **Known places** are temporary files, thumbnails, crash dumps, browser caches and the caches of npm, pip, Cargo and NuGet. These files are deleted permanently, after a confirmation. Files that are in use or changed in the last 24 hours stay, and a browser must be closed first. These places are the only exception inside the Windows folder: `Temp` and crash dumps.
 - **Also shown:** large files you have not changed for a long time, old installers and archives in Downloads, and empty folders.

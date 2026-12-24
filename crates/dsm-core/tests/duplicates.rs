@@ -289,6 +289,21 @@ fn finds_identical_folders_and_shows_only_the_outer_ones() {
 }
 
 #[test]
+fn files_of_tools_count_only_as_part_of_a_folder() {
+    let t = search(&[
+        (r"C:\a\app\.git\pack", 9000, 1, None),
+        (r"C:\a\app\main.rs", 50, 2, None),
+        (r"C:\b\app\.git\pack", 9000, 1, None),
+        (r"C:\b\app\main.rs", 50, 2, None),
+        (r"C:\c\.git\pack", 9000, 1, None),
+    ]);
+    let g = groups(&t);
+    assert_eq!(g, [[r"C:\a", r"C:\b"], [r"C:\a\app\main.rs", r"C:\b\app\main.rs"]]);
+    let r = t.run(t.plan(&[r"C:\a"]), Method::Delete);
+    assert_eq!(r.results[0].outcome, Outcome::Removed);
+}
+
+#[test]
 fn an_identical_folder_goes_only_while_the_other_is_complete() {
     let t = search(&two_folders(None));
     let plan = t.plan(&[r"C:\a\Trip"]);
@@ -325,8 +340,10 @@ fn other_finds() {
         (r"C:\Users\Ann\AppData\Local\big.dat", BIG, 1, None),
         (r"C:\Data\none\below\x", 1, 1, None),
         (r"C:\Data\full\x", 1, 1, None),
+        (r"C:\Data\full\.git\refs\tags\x", 1, 1, None),
     ]);
     d.0.lock().unwrap().items.remove(r"C:\Data\none\below\x");
+    d.0.lock().unwrap().items.remove(r"C:\Data\full\.git\refs\tags\x");
     d.change(r"C:\Users\Ann\Downloads\new.zip", |i| i.modified = 95 * DAY);
     let t = Test::new(d);
     let tree = t.tree.read().unwrap();

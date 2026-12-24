@@ -50,12 +50,14 @@ fn new_files_and_what_belongs_to_them_stay() {
         (format!(r"{TEMP}\installer\old part"), DAY),
         (format!(r"{TEMP}\installer\deep\new part"), NOW - 1),
         (format!(r"{TEMP}\unpacked today"), DAY),
+        (format!(r"{TEMP}\new folder\inside"), DAY),
         (r"C:\Users\Ann\AppData\Local\important".into(), DAY),
     ]);
     d.change(&format!(r"{TEMP}\unpacked today"), |i| i.touched = NOW - 5);
+    d.change(&format!(r"{TEMP}\new folder"), |i| i.touched = NOW - 5);
     let t = Test::new(d);
     let m = measure(&t, Known::UserTemp);
-    assert_eq!((m.files, m.recent, m.allocated, m.problem.clone()), (2, 4, 16384, None));
+    assert_eq!((m.files, m.recent, m.allocated, m.problem.clone()), (2, 5, 16384, None));
     let r = run(&t, m);
     assert_eq!((r.files, r.allocated, r.stayed.len()), (2, 16384, 0));
     let (bin, mut gone) = t.disk.gone();

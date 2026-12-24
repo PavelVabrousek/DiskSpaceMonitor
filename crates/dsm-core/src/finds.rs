@@ -12,6 +12,12 @@ use crate::tree::{NodeId, SizeMode, Tree, flag};
 use std::cmp::Reverse;
 use std::collections::HashSet;
 
+/// Folders in which development tools keep their own files, such as `.git` or `node_modules`.
+/// Even an empty folder in there can be needed.
+fn is_tool_folder(name: &str) -> bool {
+    name.starts_with('.') || matches!(name, "node_modules" | "site-packages" | "__pycache__")
+}
+
 /// Visits everything a user may want to clean up: not Windows, not installed programs, and
 /// the data of programs only if asked for. Parents come before their contents.
 pub fn own_items(t: &Tree, places: &Places, app_data: bool, mut visit: impl FnMut(NodeId)) {
@@ -21,6 +27,9 @@ pub fn own_items(t: &Tree, places: &Places, app_data: bool, mut visit: impl FnMu
         places.whole.iter().chain(&places.app_data).map(last).chain(["appdata".to_owned()]).collect();
     let closed = |n: NodeId, depth: usize, app_data: bool| {
         let name = t.name(n).to_lowercase();
+        if !app_data && is_tool_folder(&name) {
+            return true;
+        }
         if depth > 1 && !names.contains(&name) {
             return false;
         }

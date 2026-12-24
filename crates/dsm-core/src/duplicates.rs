@@ -182,7 +182,7 @@ struct Candidate {
     file_id: u128,
     /// Position in `Search::disks`.
     disk: usize,
-    /// Large enough to be shown on its own.
+    /// Shown on its own, not only as a part of a folder.
     own: bool,
 }
 
@@ -228,7 +228,10 @@ impl Search {
         let min = o.min_size.max(1);
         s.find_folders(t, places, &folders, min);
         let inside: HashSet<NodeId> = s.folders.values().flat_map(|f| &f.children).filter_map(file_of).collect();
-        files.retain(|n| t.own_size(*n) >= min || inside.contains(n));
+        files.retain(|n| t.own_size(*n) >= min);
+        let own: HashSet<NodeId> = files.iter().copied().collect();
+        // Identical folders need all their files compared, even small ones and those of tools.
+        files.extend(inside.into_iter().filter(|n| !own.contains(n) && t.own_size(*n) > 0));
 
         let mut count: HashMap<u64, u32> = HashMap::new();
         for n in &files {
@@ -254,7 +257,7 @@ impl Search {
                 modified: t.modified(n),
                 file_id: t.file_id(n),
                 disk,
-                own: t.own_size(n) >= min,
+                own: own.contains(&n),
             });
         }
         s
