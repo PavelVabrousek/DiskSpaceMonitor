@@ -31,6 +31,9 @@ pub fn verbatim(path: &WinPath) -> Vec<u16> {
 /// An open handle that closes itself.
 pub struct Handle(HANDLE);
 
+// SAFETY: Windows lets any thread use a handle, and closing needs the only owner.
+unsafe impl Send for Handle {}
+
 impl Drop for Handle {
     fn drop(&mut self) {
         // SAFETY: the handle was opened by `Handle::open`, and nothing else closes it.

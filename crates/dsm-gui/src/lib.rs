@@ -28,6 +28,7 @@ pub fn windows_system() -> System {
         contents: os.clone(),
         bin: os.clone(),
         writer: os,
+        fast: std::sync::Arc::new(dsm_windows::FileTables { helper: std::env::current_exe().ok() }),
         places: std::sync::Arc::new(dsm_windows::places()),
         log: dsm_windows::log_path(),
     }

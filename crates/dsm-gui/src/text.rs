@@ -16,6 +16,19 @@ pub const SCAN_SELECTED: &str = "Scan selected drives";
 pub const CHOOSE_FOLDER: &str = "Choose a folder…";
 pub const REFRESH: &str = "Refresh";
 pub const VIRTUAL_DRIVE: &str = "Probably a virtual drive that repeats the figures of another drive";
+pub const FAST_SCAN: &str = "Fast scan…";
+pub const FAST_HINT: &str = "Reads the file table of the drive directly. Needs administrator rights.";
+pub const FAST_WHY: &str = "The fast scan reads the list of all files (the NTFS file table) directly from the drive. Windows allows this only to administrators, so it will ask you now.";
+pub const FAST_FACTS: [&str; 4] = [
+    "Only a small helper gets these rights. It only reads this list and then ends. This window never gets them.",
+    "It sends names, sizes and dates to this window, never the contents of files.",
+    "You will also see the names and sizes of files that belong to other users of this computer.",
+    "Windows will say \"Unknown publisher\", because this program is not signed.",
+];
+pub const FAST_FALLBACK: &str = "If you say no, or if it does not work, the standard scan runs instead.";
+pub const FAST_CONTINUE: &str = "Continue";
+pub const FAST_STANDARD: &str = "Standard scan";
+pub const FAST_WAITING: &str = "Waiting for administrator rights…";
 pub const DRIVES: &str = "Drives";
 pub const STOP: &str = "Stop";
 pub const RESCAN: &str = "Rescan";
@@ -588,6 +601,18 @@ pub fn thousands(n: u64) -> String {
         out.push(c);
     }
     out
+}
+
+pub fn fast_scan_of(drive: &str) -> String {
+    format!("Fast scan of {drive}")
+}
+
+pub fn fast_read(records: u64) -> String {
+    format!("Reading the file table: {} entries", thousands(records))
+}
+
+pub fn no_fast_scan(why: &str) -> String {
+    format!("This is the standard scan, because the fast scan did not work: {why}")
 }
 
 #[cfg(test)]

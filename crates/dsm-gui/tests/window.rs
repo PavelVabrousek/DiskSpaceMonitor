@@ -4,19 +4,27 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use dsm_core::cleanup::Permit;
+use dsm_core::fast::{FastError, FastSource};
 use dsm_core::log::{ActionLog, Event, Kind};
+use dsm_core::ntfs::{ROOT, Table};
 use dsm_core::path::WinPath;
 use dsm_core::platform::*;
 use dsm_core::protect::{Folders, Places};
+use dsm_core::scan::CancelToken;
 use dsm_gui::{App, System};
 use eframe::egui::{Key, Modifiers, Theme, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+#[path = "../../dsm-core/tests/common/table.rs"]
+#[allow(dead_code)]
+mod table;
+use table::{Entry, Image};
 
 const MB: u64 = 1 << 20;
 
@@ -39,6 +47,10 @@ struct Disk {
     written: Mutex<BTreeMap<String, Vec<u8>>>,
     /// Writing stops after this many bytes, as if the drive was full.
     room: Mutex<Option<usize>>,
+    /// The user says no to administrator rights.
+    declined: Mutex<bool>,
+    /// How often the file table was read.
+    tables: AtomicU32,
 }
 
 impl Disk {
@@ -170,6 +182,35 @@ impl DirectoryReader for Disk {
             });
         }
         Ok(())
+    }
+}
+
+impl FastSource for Disk {
+    fn read_table(&self, drive: &VolumeInfo, done: &AtomicU64, cancel: &CancelToken) -> Result<Table, FastError> {
+        self.tables.fetch_add(1, Ordering::Relaxed);
+        while *self.hold.lock().unwrap() && !cancel.is_cancelled() {
+            done.store(1_234_567, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if cancel.is_cancelled() || *self.declined.lock().unwrap() {
+            return Err(if cancel.is_cancelled() { FastError::Cancelled } else { FastError::Declined });
+        }
+        let (mut image, mut numbers) = (Image::new(), BTreeMap::from([(r"C:".to_owned(), ROOT)]));
+        for (folder, items) in self.folders.lock().unwrap().iter() {
+            let folder = folder.trim_end_matches('\\');
+            for (name, size, days) in items {
+                let e = Entry {
+                    is_dir: size.is_none(),
+                    size: size.unwrap_or(0),
+                    allocated: size.unwrap_or(0).next_multiple_of(4096),
+                    modified: self.time(*days),
+                    ..Default::default()
+                };
+                let n = image.add(numbers[folder], name, e);
+                numbers.insert(format!(r"{folder}\{name}"), n);
+            }
+        }
+        image.table(drive)
     }
 }
 
@@ -451,6 +492,7 @@ impl Test {
             contents: disk.clone(),
             bin: disk.clone(),
             writer: disk.clone(),
+            fast: disk.clone(),
             places: Arc::new(Places {
                 whole: vec![r"C:\Windows".into()],
                 profiles: Some(r"C:\Users".into()),
@@ -1016,4 +1058,53 @@ fn unusable_places_are_explained() {
     assert!(t.row("No backup was found").is_some());
     t.click("Choose a folder with a backup\u{2026}");
     t.until("the answer", |t| t.row("no backup that this version can read").is_some() || t.row("not found").is_some());
+}
+
+#[test]
+fn fast_scan_asks_first_and_shows_the_same() {
+    let mut t = Test::scanned(Theme::Light);
+    let standard = t.row("Users, ").unwrap();
+    t.click("Drives");
+    let ask = |t: &mut Test| t.h.query_all_by_label("Fast scan…").next().unwrap().click();
+    // Neither the cloud drive nor any other mirror offers it.
+    assert_eq!(t.h.query_all_by_label("Fast scan…").count(), 3);
+    ask(&mut t);
+    t.settle();
+    assert!(t.row("Only a small helper").is_some());
+    assert_eq!(t.disk.tables.load(Ordering::Relaxed), 0, "nothing happens before the user agrees");
+    t.picture("fast-ask");
+    t.click("Cancel");
+    assert!(t.row("Only a small helper").is_none());
+
+    ask(&mut t);
+    t.settle();
+    *t.disk.hold.lock().unwrap() = true;
+    t.h.get_by_label("Continue").click();
+    t.until("the progress", |t| t.row("Reading the file table: 1,234,567").is_some());
+    t.picture("fast-reading");
+    t.h.get_by_label("Cancel").click();
+    t.until("the drives", |t| t.row("Reading the file table").is_none());
+    t.settle();
+    assert!(t.h.query_by_label("Scan selected drives").is_some());
+
+    *t.disk.hold.lock().unwrap() = false;
+    ask(&mut t);
+    t.settle();
+    t.click("Continue");
+    assert_eq!(t.row("Users, "), Some(standard));
+    assert!(t.row("standard scan").is_none());
+    t.click("Rescan");
+    assert_eq!(t.disk.tables.load(Ordering::Relaxed), 3, "a rescan is of the same kind");
+}
+
+#[test]
+fn without_rights_the_standard_scan_runs() {
+    let mut t = Test::new(Theme::Dark);
+    *t.disk.declined.lock().unwrap() = true;
+    t.h.query_all_by_label("Fast scan…").next().unwrap().click();
+    t.settle();
+    t.click("Continue");
+    assert!(t.row("Users, ").is_some());
+    assert!(t.row("administrator rights were not granted").is_some());
+    t.picture("fast-declined");
 }

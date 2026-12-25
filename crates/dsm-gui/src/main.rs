@@ -3,6 +3,10 @@
 
 #[cfg(windows)]
 fn main() {
+    // The second start for the fast scan, with administrator rights. No window opens.
+    if let Some(code) = dsm_windows::help() {
+        std::process::exit(code);
+    }
     dsm_windows::show_cloud_placeholders();
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()

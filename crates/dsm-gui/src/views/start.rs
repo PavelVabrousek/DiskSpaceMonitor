@@ -4,6 +4,7 @@ use super::line;
 use crate::style::palette;
 use crate::text;
 use dsm_core::export::format_size;
+use dsm_core::fast::is_supported;
 use dsm_core::path::WinPath;
 use dsm_core::platform::VolumeInfo;
 use eframe::egui::{
@@ -19,6 +20,8 @@ pub struct Drive {
 /// What the user chose here.
 pub enum Choice {
     Scan(Vec<WinPath>),
+    /// The fast scan of one drive, which needs an explanation first.
+    Fast(VolumeInfo),
     PickFolder,
     Refresh,
 }
@@ -100,6 +103,12 @@ fn card(ui: &mut Ui, d: &mut Drive, choice: &mut Option<Choice>) {
                     let b = ui.add_enabled(v.total > 0, Button::new(label).fill(p.button).min_size(vec2(76.0, 28.0)));
                     if b.clicked() {
                         *choice = Some(Choice::Scan(vec![path(v)]));
+                    }
+                    if v.total > 0 && is_supported(v) && !d.is_mirror {
+                        let b = ui.add(Button::new(text::FAST_SCAN).min_size(vec2(0.0, 28.0)));
+                        if b.on_hover_text(text::FAST_HINT).clicked() {
+                            *choice = Some(Choice::Fast(v.clone()));
+                        }
                     }
                 });
             });

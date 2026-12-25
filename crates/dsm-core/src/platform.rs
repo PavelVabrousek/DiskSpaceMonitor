@@ -102,6 +102,12 @@ pub trait DirectoryReader: Send + Sync {
     /// Adds the folder's items to `out`. On error, items already added stay there.
     /// Stops early, without an error, once `cancelled` returns true.
     fn read_dir(&self, path: &WinPath, cancelled: &dyn Fn() -> bool, out: &mut Listing) -> Result<(), SysError>;
+
+    /// True if sizes from `read_dir` below this starting point are exact. Folder entries of
+    /// Windows can be out of date.
+    fn has_exact_sizes(&self, _: &WinPath) -> bool {
+        false
+    }
 }
 
 /// What other programs may do with a file while it is open here.

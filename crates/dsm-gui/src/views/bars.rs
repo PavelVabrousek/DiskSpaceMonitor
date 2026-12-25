@@ -89,7 +89,8 @@ pub fn status(ui: &mut Ui, s: &Session, notice: Option<&str>, show_skipped: &mut
             if x.cancelled {
                 ui.colored_label(p.warning, text::stopped(s.totals.files));
             } else {
-                ui.label(text::done(s.totals.files, s.totals.folders, x.elapsed.as_secs_f64()));
+                let before = s.fast.as_ref().map_or(std::time::Duration::ZERO, |f| f.1);
+                ui.label(text::done(s.totals.files, s.totals.folders, (x.elapsed + before).as_secs_f64()));
             }
         }
         if !s.skipped.is_empty() {

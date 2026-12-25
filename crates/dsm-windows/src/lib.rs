@@ -2,12 +2,13 @@
 //!
 //! All `unsafe` code of the project belongs in this crate, in small functions that state why
 //! they are sound. Only `remove.rs` removes files, and only with a permit of the core. `write.rs`
-//! creates new ones.
+//! creates new ones. `fast.rs` also runs with administrator rights, in a process that can only read.
 #![cfg(windows)]
 #![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
 
 mod content;
 mod dir;
+mod fast;
 mod handle;
 mod places;
 mod process;
@@ -17,6 +18,7 @@ pub use shell::show_error;
 mod volume;
 mod write;
 
+pub use fast::{FileTables, help};
 pub use places::{log_path, places};
 pub use process::{cancel_on_ctrl_c, show_cloud_placeholders};
 
