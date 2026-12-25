@@ -281,8 +281,10 @@ fn all_items(platform: Arc<dyn ScanPlatform>, folder: &Path) -> (HashMap<Vec<u8>
     println!("{:?}", s.wait().unwrap());
     let t = tree.read().unwrap();
     let see = |n| {
-        let id = if t.has(n, flag::DIR) { 0 } else { t.file_id(n) };
-        (t.size(n, SizeMode::Logical), t.size(n, SizeMode::Allocated), t.attributes(n), t.modified(n), id)
+        // The entry of a folder in the folder above gets a new date only later. The file table
+        // has the right one.
+        let (modified, id) = if t.has(n, flag::DIR) { (0, 0) } else { (t.modified(n), t.file_id(n)) };
+        (t.size(n, SizeMode::Logical), t.size(n, SizeMode::Allocated), t.attributes(n), modified, id)
     };
     let all = t.descendants(NodeId::TOP).filter(|n| t.parent(*n) != Some(NodeId::TOP));
     (all.map(|n| (t.path(n).as_bytes().to_vec(), see(n))).collect(), t.totals(NodeId::TOP))
