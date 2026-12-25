@@ -508,11 +508,15 @@ impl Tree {
 
     /// The drive or folder the scan started from that contains `n`.
     pub fn root_of(&self, n: NodeId) -> Option<&RootInfo> {
+        self.roots.get(self.root_index(n)?)
+    }
+
+    pub(crate) fn root_index(&self, n: NodeId) -> Option<usize> {
         let mut at = n;
         while let Some(p) = self.parent(at).filter(|p| *p != NodeId::TOP) {
             at = p;
         }
-        self.roots().find(|(r, _)| *r == at).map(|r| r.1)
+        at.index().checked_sub(1)
     }
 
     /// 0 if the file system does not provide IDs that stay the same.

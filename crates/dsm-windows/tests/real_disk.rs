@@ -2,19 +2,21 @@
 #![cfg(windows)]
 #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
 
+use dsm_core::fast::{FastDisk, FastError, FastSource};
 use dsm_core::path::WinPath;
 use dsm_core::platform::*;
 use dsm_core::scan::*;
 use dsm_core::stats;
 use dsm_core::tree::*;
-use dsm_windows::Windows;
+use dsm_windows::{FileTables, Windows};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use windows::Win32::Storage::FileSystem::{GetCompressedFileSizeW, GetDiskFreeSpaceW};
 use windows::core::{PCWSTR, w};
@@ -245,4 +247,129 @@ fn rescan_on_a_real_disk() {
     rescan(&Windows, &tree, a, &ScanOptions::default(), &Progress::default(), &CancelToken::default()).unwrap();
     let t = tree.read().unwrap();
     assert_eq!((t.totals(NodeId::TOP).logical, t.totals(NodeId::TOP).files), (7010, 2));
+}
+
+/// The drive of this folder with its file table. `None` without administrator rights, which
+/// the test computers of GitHub have.
+fn fast(folder: &Path) -> Option<Arc<FastDisk>> {
+    let volume = Windows.resolve_root(&wide(folder)).unwrap().volume;
+    let drive = plain(folder)[..2].to_owned();
+    // New files reach the file table on the disk only after a while.
+    if std::env::var_os("CI").is_some() {
+        run("fsutil", &["volume", "flush", &drive]);
+    }
+    let start = std::time::Instant::now();
+    match (FileTables { helper: None }).read_table(&volume, &AtomicU64::new(0), &CancelToken::default()) {
+        Ok(t) => {
+            println!("file table of {} read in {:.1} s", volume.root, start.elapsed().as_secs_f64());
+            Some(Arc::new(FastDisk::new(Arc::new(Windows), &volume, t)))
+        }
+        Err(FastError::Declined) if std::env::var_os("CI").is_none() => {
+            println!("skipped, because reading the file table needs administrator rights");
+            None
+        }
+        Err(e) => panic!("{e}"),
+    }
+}
+
+type Seen = (u64, u64, u32, i64, u128);
+
+/// Every item below `folder` with what a scan says about it.
+fn all_items(platform: Arc<dyn ScanPlatform>, folder: &Path) -> (HashMap<Vec<u8>, Seen>, Totals) {
+    let s = Scan::start(platform, &[wide(folder)], ScanOptions::default(), CancelToken::default()).unwrap();
+    let tree = s.tree.clone();
+    println!("{:?}", s.wait().unwrap());
+    let t = tree.read().unwrap();
+    let see = |n| {
+        let id = if t.has(n, flag::DIR) { 0 } else { t.file_id(n) };
+        (t.size(n, SizeMode::Logical), t.size(n, SizeMode::Allocated), t.attributes(n), t.modified(n), id)
+    };
+    let all = t.descendants(NodeId::TOP).filter(|n| t.parent(*n) != Some(NodeId::TOP));
+    (all.map(|n| (t.path(n).as_bytes().to_vec(), see(n))).collect(), t.totals(NodeId::TOP))
+}
+
+fn show(path: &[u8]) -> String {
+    String::from_utf8_lossy(path).into_owned()
+}
+
+#[test]
+fn the_fast_scan_shows_the_same() {
+    let s = TestSandbox::new();
+    s.file("a.txt", 5000);
+    s.file("tiny", 100);
+    s.file("empty", 0);
+    s.file("trailing.", 4200);
+    s.file("žluťoučký 😀.dat", 7000);
+    fs::write(s.0.join(OsString::from_wide(&[0x61, 0xD800, 0x62])), [7; 4097]).unwrap();
+    let big = s.file(r"one\b.bin", 123_457);
+    s.dir("links");
+    // So many names that they do not fit into one record.
+    for i in 0..60 {
+        fs::hard_link(&big, s.0.join(format!(r"links\another name of the same file {i}"))).unwrap();
+    }
+    run("cmd", &["/c", "mklink", "/J", &plain(&s.0.join(r"one\loop")), &plain(&s.0)]);
+    let long = ["x".repeat(200), "y".repeat(200), "z".repeat(200)].join(r"\");
+    s.file(&format!(r"{long}\deep.txt"), 9000);
+    fs::write(format!("{}:stream", s.file("streams", 300).display()), [1; 50_000]).unwrap();
+    let sparse = s.file("sparse", 1);
+    run("fsutil", &["sparse", "setflag", &plain(&sparse)]);
+    let f = fs::OpenOptions::new().write(true).open(&sparse).unwrap();
+    f.seek_write(&[1; 4096], 50_000_000).unwrap();
+    drop(f);
+    for (name, how) in [("packed", &["/c"][..]), ("system-packed", &["/c", "/exe:xpress4k"])] {
+        let p = s.0.join(name);
+        fs::write(&p, vec![b'a'; 1_000_000]).unwrap();
+        run("compact", &[how, &[&plain(&p)]].concat());
+    }
+    run("attrib", &["+h", "+r", &plain(&s.file("hidden", 10))]);
+    // Many folders and files, and some that were removed again.
+    for i in 0..500 {
+        s.file(&format!(r"many\{}\{i}", i % 20), i * 10);
+    }
+    for i in 0..100 {
+        fs::remove_file(s.0.join(format!(r"many\{}\{i}", i % 20))).unwrap();
+    }
+
+    let Some(disk) = fast(&s.0) else { return };
+    let (want, totals) = all_items(Arc::new(Windows), &s.0);
+    let (got, fast_totals) = all_items(disk, &s.0);
+    let mut wrong = 0;
+    for (path, w) in &want {
+        if got.get(path) != Some(w) {
+            println!("{}: {w:?}, fast {:?}", show(path), got.get(path));
+            wrong += 1;
+        }
+    }
+    for path in got.keys().filter(|p| !want.contains_key(*p)) {
+        println!("{}: only in the fast scan", show(path));
+        wrong += 1;
+    }
+    assert_eq!((wrong, fast_totals), (0, totals));
+    assert!(want.len() > 490);
+}
+
+/// The Windows folder has everything that real drives have. Other programs change it all the
+/// time, so a few differences are normal.
+#[test]
+fn the_fast_scan_agrees_about_windows() {
+    if std::env::var_os("CI").is_none() {
+        return;
+    }
+    let folder = Path::new(r"\\?\C:\Windows");
+    let Some(disk) = fast(folder) else { return };
+    let (want, _) = all_items(Arc::new(Windows), folder);
+    let (got, _) = all_items(disk, folder);
+    let mut wrong = 0;
+    for (path, w) in &want {
+        // Sizes only, because running programs change dates.
+        let g = got.get(path);
+        if g.map(|g| (g.0, g.1)) != Some((w.0, w.1)) && w.2 & ATTR_DIRECTORY == 0 {
+            wrong += 1;
+            if wrong <= 30 {
+                println!("{}: {w:?}, fast {g:?}", show(path));
+            }
+        }
+    }
+    println!("{} items, {} in the fast scan, {wrong} differ", want.len(), got.len());
+    assert!(want.len() > 50_000 && wrong * 1000 < want.len());
 }

@@ -5,6 +5,7 @@ pub mod bars;
 pub mod bin;
 pub mod choose;
 pub mod cleanup;
+pub mod fast;
 pub mod largest;
 pub mod map;
 pub mod reclaim;

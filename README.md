@@ -2,7 +2,7 @@
 
 A local Windows app, written in Rust, that shows which folders and file types use the space on a disk and helps to reclaim it safely. It makes no network requests.
 
-**Status:** milestone 5 of 7. The window shows what uses the space, finds duplicates and other things that can go, and removes what you choose after a review, on request with a checked backup on another drive.
+**Status:** milestone 6 of 7. The window shows what uses the space, finds duplicates and other things that can go, and removes what you choose after a review, on request with a checked backup on another drive.
 
 ## Use the window
 
@@ -13,6 +13,17 @@ Start `DiskSpaceMonitor.exe`, then scan a drive, several drives or a folder. The
 - Double-click in the treemap or press Enter in the tree to zoom in. Backspace zooms out.
 - Right-click an item to open it, show it in Explorer, copy its path, see its properties, rescan it or exclude it.
 - Keys: arrows in every list, F5 rescans the selected folder, Ctrl+F searches, Ctrl+C copies the path, Ctrl + and Ctrl - change the text size.
+
+## Fast scan
+
+NTFS drives have a second button, "Fast scan…". It reads the file table of the drive directly instead of asking Windows for every folder. Windows allows this only to administrators, so the app explains it first and then Windows asks. The standard scan needs no special rights and shows the same sizes.
+
+- The window never gets administrator rights. It starts itself a second time as a helper that opens the drive for reading, sends the list of files and ends. As a helper it does nothing else, and it never writes to a drive.
+- The helper sends names, sizes, dates and attributes. The contents of files never leave it.
+- Both sides check that they talk to the right process, and the window checks everything it receives.
+- If you say no, or if anything goes wrong, the standard scan runs instead and the app tells why.
+- The list includes files of other users and folders that the standard scan cannot open.
+- Changes of the last few seconds can be missing, because Windows writes them to the drive with a delay. Rescans of single folders and all checks before a removal always ask Windows.
 
 ## Clean up
 
@@ -63,10 +74,11 @@ A backup does not include access rights, links, or additional data streams of a 
 dsm drives
 dsm scan C:\
 dsm scan C:\Users D:\ --depth 3 --exclude *.iso --exclude C:\Users\me\Games
+dsm scan C:\ --fast
 dsm scan C:\ --json report.json --csv items.csv
 ```
 
-`dsm` needs no administrator rights and never changes or deletes files. Reports are written only to new files. Ctrl+C stops a scan and shows what was found so far. `dsm scan --help` lists all options.
+`dsm` never changes or deletes files. Reports are written only to new files. Ctrl+C stops a scan and shows what was found so far. Only `--fast` needs a terminal with administrator rights; without them, the standard scan runs. `dsm scan --help` lists all options.
 
 ## How sizes are counted
 
@@ -96,4 +108,4 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo build --release -p dsm-cli -p dsm-gui
 ```
 
-The tests of `dsm-windows` run on Windows only and work inside a temporary folder they create. They remove, back up and restore real files there, and on GitHub also on a small virtual FAT32 drive. The cleanup tests leave a few small files in the Recycle Bin. On other systems, `cargo test` covers the core and the window with a simulated disk. Set `DSM_SCREENSHOTS` to a folder to keep pictures of the window from the tests.
+The tests of `dsm-windows` run on Windows only and work inside a temporary folder they create. They remove, back up and restore real files there, and on GitHub also on a small virtual FAT32 drive. The cleanup tests leave a few small files in the Recycle Bin. The tests of the fast scan read the file table of the drive and are skipped without administrator rights. On other systems, `cargo test` covers the core and the window with a simulated disk. Set `DSM_SCREENSHOTS` to a folder to keep pictures of the window from the tests.

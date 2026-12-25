@@ -537,6 +537,13 @@ fn confirm_sizes(
         let skip = flag::DIR | flag::LINK | flag::CLOUD_ONLY | flag::EXCLUDED | flag::REMOVED | flag::HARD_LINK;
         let single = t.descendants(only_below.unwrap_or(NodeId::TOP)).filter(|n| !t.has(*n, skip) && special(*n));
         work.extend(single.map(|n| LinkGroup { names: vec![n] }));
+        let exact: Vec<bool> = t.roots().map(|(_, r)| platform.has_exact_sizes(&r.path)).collect();
+        if exact.contains(&true) {
+            work.retain(|g| {
+                let root = g.names.first().and_then(|n| t.root_index(*n));
+                !root.is_some_and(|i| exact.get(i) == Some(&true))
+            });
+        }
         // A name that is only online must not be opened.
         work.retain(|g| !g.names.iter().any(|n| t.has(*n, flag::CLOUD_ONLY)));
         let n = thread_count(&t, options);

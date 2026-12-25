@@ -23,6 +23,7 @@ jobs:
         run: |
           ./target/release/dsm.exe drives
           ./target/release/dsm.exe scan C:\Windows --top 5
+          ./target/release/dsm.exe scan C:\ --fast --top 5
   dependencies:
     runs-on: ubuntu-latest
     timeout-minutes: 10

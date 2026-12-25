@@ -10,7 +10,7 @@ use dsm_core::exclude::Exclusions;
 use dsm_core::export::{format_size, format_time};
 use dsm_core::filter::{Filter, TICKS_PER_DAY};
 use dsm_core::path::WinPath;
-use dsm_core::platform::ScanPlatform;
+use dsm_core::platform::{ScanPlatform, VolumeInfo};
 use dsm_core::scan::{CancelToken, Phase, Progress, Scan, ScanError, ScanOptions, ScanSummary, recheck};
 use dsm_core::stats::{Category, DriveBalance, drive_balance};
 use dsm_core::tree::{NodeId, SizeMode, Totals, Tree, flag};
@@ -75,6 +75,8 @@ pub struct Session {
     pub summary: Option<ScanSummary>,
     pub error: Option<String>,
     pub folders: Vec<WinPath>,
+    /// The drive, if this is a fast scan, and how long reading its file table took.
+    pub fast: Option<(VolumeInfo, Duration)>,
 
     pub mode: SizeMode,
     pub filter: Filter,
@@ -141,6 +143,7 @@ impl Session {
             summary: None,
             error: None,
             folders,
+            fast: None,
             mode,
             filter: Filter::default(),
             age: None,

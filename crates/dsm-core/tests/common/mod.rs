@@ -1,6 +1,7 @@
 //! A disk that exists only in memory, and the steps of a cleanup on it.
 #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used, dead_code)]
 
+pub mod table;
 pub mod usb;
 pub use usb::Usb;
 

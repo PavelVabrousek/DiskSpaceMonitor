@@ -4,6 +4,7 @@ use crate::backup;
 use crate::cleaning::{Cleaning, Stage, Work};
 use crate::reclaim::{Finds, Page, PlaceStage};
 use crate::session::Session;
+use crate::views::fast::{self, FastScan, Reading};
 use crate::views::{
     Action, ListState, backup as backup_view, bars, bin, choose, cleanup, largest, map, reclaim, start, tree, types,
 };
@@ -12,7 +13,9 @@ use dsm_core::cleanup::known::{Known, Measured, PlaceReport, look};
 use dsm_core::cleanup::{CleanupReport, ReviewedPlan, Tools, empty_bin};
 use dsm_core::duplicates::{Duplicates, Keep};
 use dsm_core::exclude::Exclusions;
+use dsm_core::fast::{FastDisk, FastError, FastSource};
 use dsm_core::log::{self, ActionLog, Event as LogEvent, Line};
+use dsm_core::ntfs::Table;
 use dsm_core::path::WinPath;
 use dsm_core::platform::{
     BinInfo, ContentReader, RecycleBin, Remover, ScanPlatform, Shell, SysError, VolumeInfo, Writer,
@@ -39,6 +42,8 @@ pub struct System {
     pub contents: Arc<dyn ContentReader>,
     pub bin: Arc<dyn RecycleBin>,
     pub writer: Arc<dyn Writer>,
+    /// Reads the file table of a drive for the fast scan.
+    pub fast: Arc<dyn FastSource>,
     pub places: Arc<Places>,
     /// The file that records every removal. Nothing is removed without it.
     pub log: Option<PathBuf>,
@@ -54,6 +59,8 @@ impl System {
 enum Message {
     Drives(Vec<VolumeInfo>),
     Folder(WinPath),
+    /// The file table, for the request with this number.
+    Table(u64, Box<Result<Table, FastError>>),
     Failed(String),
     Reviewed(u64, Option<ReviewedPlan>),
     Cleaned(CleanupReport),
@@ -83,6 +90,9 @@ pub struct App {
     drives: Option<Vec<start::Drive>>,
     start_error: Option<String>,
     session: Option<Session>,
+    fast: Option<FastScan>,
+    /// Counts reads of a file table, so a cancelled one is not taken for the current one.
+    fast_number: u64,
 
     mode: SizeMode,
     theme: ThemePreference,
@@ -119,6 +129,8 @@ impl App {
             drives: None,
             start_error: None,
             session: None,
+            fast: None,
+            fast_number: 0,
             mode: SizeMode::default(),
             theme: ThemePreference::System,
             exclusions: Vec::new(),
@@ -151,7 +163,61 @@ impl App {
     }
 
     pub fn scan(&mut self, folders: Vec<WinPath>) {
-        match Session::start(self.system.disk.clone(), &self.ctx, folders, &self.exclusions, self.mode) {
+        self.scan_with(self.system.disk.clone(), folders);
+    }
+
+    /// Reads the file table of a drive. Windows may ask the user for administrator rights.
+    fn read_table(&mut self, drive: VolumeInfo) {
+        self.fast_number += 1;
+        let reading = Reading { done: Arc::default(), cancel: CancelToken::default(), since: Instant::now() };
+        let (number, source, done, cancel) =
+            (self.fast_number, self.system.fast.clone(), reading.done.clone(), reading.cancel.clone());
+        self.fast = Some(FastScan { drive: drive.clone(), reading: Some(reading) });
+        self.in_background(move || {
+            let read = std::panic::AssertUnwindSafe(|| source.read_table(&drive, &done, &cancel));
+            // Whatever goes wrong, the window must get an answer and go on with the standard scan.
+            let table = std::panic::catch_unwind(read);
+            let table = table.unwrap_or(Err(FastError::Malformed("reading it stopped unexpectedly")));
+            Some(Message::Table(number, Box::new(table)))
+        });
+    }
+
+    /// Scans with the file table, or in the standard way if there is none.
+    fn received_table(&mut self, number: u64, table: Result<Table, FastError>) {
+        if number != self.fast_number {
+            return;
+        }
+        let Some(FastScan { drive, reading: Some(reading) }) = self.fast.take() else { return };
+        let folders = vec![WinPath::from(drive.root.as_str())];
+        match table {
+            Ok(t) => {
+                self.scan_with(Arc::new(FastDisk::new(self.system.disk.clone(), &drive, t)), folders);
+                if let Some(s) = &mut self.session {
+                    s.fast = Some((drive, reading.since.elapsed()));
+                }
+            }
+            Err(e) => {
+                self.scan(folders);
+                self.notice = Some((text::no_fast_scan(&e.to_string()), Instant::now()));
+            }
+        }
+    }
+
+    fn fast_request(&mut self, r: fast::Request) {
+        let Some(f) = self.fast.take() else { return };
+        match r {
+            fast::Request::Start => self.read_table(f.drive),
+            fast::Request::Standard => self.scan(vec![WinPath::from(f.drive.root.as_str())]),
+            fast::Request::Cancel => {
+                if let Some(r) = f.reading {
+                    r.cancel.cancel();
+                }
+            }
+        }
+    }
+
+    fn scan_with(&mut self, disk: Arc<dyn ScanPlatform>, folders: Vec<WinPath>) {
+        match Session::start(disk, &self.ctx, folders, &self.exclusions, self.mode) {
             Ok(s) => {
                 self.session = Some(s);
                 self.start_error = None;
@@ -173,6 +239,7 @@ impl App {
         self.session.as_ref().map_or(self.drives.is_some(), Session::is_settled)
             && (!self.bins.open || self.bins.bins.is_some())
             && self.backup.is_settled()
+            && self.fast.as_ref().is_none_or(|f| f.reading.is_none())
     }
 
     /// What the scan is doing, or `None` on the start screen.
@@ -235,6 +302,7 @@ impl App {
             match m {
                 Message::Drives(v) => self.drives = Some(start::drives(v)),
                 Message::Folder(f) => self.scan(vec![f]),
+                Message::Table(n, t) => self.received_table(n, *t),
                 Message::Reviewed(n, plan) => {
                     if let Some(s) = &mut self.session {
                         s.cleaning.reviewed(n, plan);
@@ -588,7 +656,7 @@ impl App {
                         s.stop();
                     }
                 } else if ui.button(text::RESCAN).on_hover_text(text::RESCAN_HINT).clicked() {
-                    again = Some(s.folders.clone());
+                    again = Some((s.folders.clone(), s.fast.clone()));
                 }
                 ui.separator();
             }
@@ -648,8 +716,10 @@ impl App {
             self.drives = None;
             self.load_drives();
         }
-        if let Some(folders) = again {
-            self.scan(folders);
+        match again {
+            Some((_, Some((drive, _)))) => self.read_table(drive),
+            Some((folders, None)) => self.scan(folders),
+            None => {}
         }
     }
 
@@ -726,6 +796,9 @@ impl App {
                 Some(bin::Request::Empty(which)) => self.empty_bins(which),
                 None => {}
             }
+        }
+        if let Some(r) = self.fast.as_mut().and_then(|f| fast::show(ctx, f)) {
+            self.fast_request(r);
         }
         if !self.unfinished.is_empty() {
             egui::Modal::new(egui::Id::unique("unfinished")).show(ctx, |ui| {
@@ -905,6 +978,7 @@ impl eframe::App for App {
             CentralPanel::no_frame().frame(pane).show(ui, |ui| {
                 match start::show(ui, self.drives.as_mut(), self.start_error.as_deref()) {
                     Some(start::Choice::Scan(folders)) => self.scan(folders),
+                    Some(start::Choice::Fast(drive)) => self.fast = Some(FastScan { drive, reading: None }),
                     Some(start::Choice::PickFolder) => {
                         let shell = self.system.shell.clone();
                         self.in_background(move || shell.pick_folder().map(Message::Folder));

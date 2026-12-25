@@ -84,7 +84,7 @@ fn device_of(root: &str) -> Option<Handle> {
 }
 
 /// Sends a query that only returns data. Gives the number of bytes received.
-fn query(h: &Handle, code: u32, input: &[u32], out: &mut [u64]) -> Option<usize> {
+pub fn query(h: &Handle, code: u32, input: &[u32], out: &mut [u64]) -> Option<usize> {
     let mut got = 0u32;
     // SAFETY: both buffers are valid for the lengths given, and the call is synchronous.
     unsafe {

@@ -1,12 +1,13 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use dsm_core::exclude::Exclusions;
 use dsm_core::export::{Report, format_size as human, write_csv};
+use dsm_core::fast::{FastDisk, FastError, FastSource};
 use dsm_core::path::WinPath;
-use dsm_core::platform::VolumeProvider;
+use dsm_core::platform::{ScanPlatform, VolumeProvider};
 use dsm_core::scan::{CancelToken, Phase, Scan, ScanOptions, ScanSummary};
 use dsm_core::stats;
 use dsm_core::tree::{NodeId, SizeMode, Tree, flag};
-use dsm_windows::Windows;
+use dsm_windows::{FileTables, Windows};
 use std::error::Error;
 use std::ffi::OsString;
 use std::fs::File;
@@ -14,8 +15,9 @@ use std::io::{BufWriter, IsTerminal, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Shows which folders and file types use the space on a disk. Never changes or deletes files.
 #[derive(Parser)]
@@ -41,6 +43,10 @@ struct ScanArgs {
     /// Leave out names (*.iso) or paths (C:\Games). Can be repeated
     #[arg(short = 'x', long, value_name = "PATTERN")]
     exclude: Vec<String>,
+    /// Read the NTFS file table of a drive directly. Works only for one whole drive such as
+    /// C:\ and in a terminal with administrator rights. Otherwise the standard scan runs
+    #[arg(long)]
+    fast: bool,
     /// Which size to show and sort by
     #[arg(long, value_enum, default_value = "allocated")]
     size: Mode,
@@ -115,6 +121,30 @@ fn create(path: &Path) -> Result<BufWriter<File>, String> {
     File::create_new(path).map(BufWriter::new).map_err(|e| format!("cannot create {}: {e}", path.display()))
 }
 
+/// The drive with its file table, or `None` after telling why the standard scan has to do.
+fn fast(folders: &[WinPath], cancel: &CancelToken) -> Option<Arc<dyn ScanPlatform>> {
+    let read = || {
+        let [folder] = folders else { return Err(FastError::NotSupported) };
+        let root = Windows.resolve_root(folder).map_err(FastError::System)?;
+        if !root.is_volume_root {
+            return Err(FastError::NotSupported);
+        }
+        let table = FileTables { helper: None }.read_table(&root.volume, &AtomicU64::new(0), cancel)?;
+        Ok(FastDisk::new(Arc::new(Windows), &root.volume, table))
+    };
+    match read() {
+        Ok(d) => Some(Arc::new(d)),
+        Err(FastError::Declined) => {
+            eprintln!("dsm: the fast scan needs a terminal with administrator rights. This is the standard scan.");
+            None
+        }
+        Err(e) => {
+            eprintln!("dsm: this is the standard scan, because the fast scan did not work: {e}");
+            None
+        }
+    }
+}
+
 fn scan(a: &ScanArgs) -> Result<ExitCode, Box<dyn Error>> {
     let mode = match a.size {
         Mode::Allocated => SizeMode::Allocated,
@@ -129,7 +159,10 @@ fn scan(a: &ScanArgs) -> Result<ExitCode, Box<dyn Error>> {
 
     let cancel = CancelToken::default();
     dsm_windows::cancel_on_ctrl_c(cancel.clone());
-    let scan = Scan::start(Arc::new(Windows), &folders, options, cancel)?;
+    let start = Instant::now();
+    let platform = if a.fast { fast(&folders, &cancel) } else { None };
+    let before = start.elapsed();
+    let scan = Scan::start(platform.unwrap_or_else(|| Arc::new(Windows)), &folders, options, cancel)?;
     let live = std::io::stderr().is_terminal();
     let mut ticks = 0u32;
     while !scan.is_finished() {
@@ -151,7 +184,8 @@ fn scan(a: &ScanArgs) -> Result<ExitCode, Box<dyn Error>> {
         eprint!("\r{:50}\r", "");
     }
     let tree = scan.tree.clone();
-    let summary = scan.wait()?;
+    let mut summary = scan.wait()?;
+    summary.elapsed += before;
     let tree = tree.read().unwrap_or_else(PoisonError::into_inner);
     print(&tree, &summary, a, mode)?;
     if let Some(mut f) = json {
