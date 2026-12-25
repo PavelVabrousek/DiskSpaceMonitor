@@ -5,7 +5,7 @@
 
 use crate::path::{WinPath, display_name};
 use crate::platform::{Listing, RawEntry, RootInfo, SysError};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -41,7 +41,8 @@ pub mod flag {
     pub const REMOVED: u16 = 1 << 7;
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SizeMode {
     #[default]
     Allocated,
@@ -97,7 +98,7 @@ pub struct LinkGroup {
     pub names: Vec<NodeId>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Tree {
     parent: Vec<u32>,
     name_at: Vec<u32>,
@@ -490,6 +491,56 @@ impl Tree {
         Ok(())
     }
 
+    // ---- a tree from a file -------------------------------------------------------------
+
+    /// Adds all children of a folder. Call it for folders in the order of their numbers, and
+    /// [`finish_restored`](Self::finish_restored) after the last one.
+    pub(crate) fn restore_children<E: From<TooLarge>>(
+        &mut self,
+        folder: NodeId,
+        count: u32,
+        mut next: impl FnMut(&mut Vec<u8>) -> Result<(RawEntry, u16), E>,
+    ) -> Result<Range<u32>, E> {
+        let first = self.parent.len() as u32;
+        let mut name = Vec::new();
+        for _ in 0..count {
+            name.clear();
+            let (e, flags) = next(&mut name)?;
+            self.push_node(folder.0, &name, &e, flags)?;
+        }
+        let end = self.parent.len() as u32;
+        if let Some(f) = self.folder_mut(folder) {
+            (f.first, f.count) = (first, end - first);
+        }
+        Ok(first..end)
+    }
+
+    pub(crate) fn restore_flags(&mut self, n: NodeId, f: u16) {
+        self.set_flag(n, f);
+    }
+
+    /// Takes over which folders could not be read, and calculates all totals.
+    pub(crate) fn finish_restored(&mut self, skipped: Vec<(NodeId, SysError)>) {
+        for f in &mut self.folders {
+            f.totals = Totals::default();
+        }
+        // Numbers of children are always higher.
+        for i in (1..self.len()).rev() {
+            let n = NodeId(i as u32);
+            if self.has(n, flag::UNREAD)
+                && let Some(f) = self.folder_mut(n)
+            {
+                f.totals.unread += 1;
+            }
+            let mut sum = self.own_totals(n);
+            sum.add(&self.totals(n));
+            if let Some(f) = self.folder_mut(NodeId(self.parent[i])) {
+                f.totals.add(&sum);
+            }
+        }
+        self.skipped = skipped;
+    }
+
     // ---- reading --------------------------------------------------------------------
 
     fn folder_mut(&mut self, n: NodeId) -> Option<&mut Folder> {
@@ -517,6 +568,11 @@ impl Tree {
             at = p;
         }
         at.index().checked_sub(1)
+    }
+
+    /// The ID as the file system gave it.
+    pub(crate) fn raw_id(&self, n: NodeId) -> u128 {
+        self.id_of(n.index())
     }
 
     /// 0 if the file system does not provide IDs that stay the same.

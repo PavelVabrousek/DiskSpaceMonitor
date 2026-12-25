@@ -1,9 +1,11 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use dsm_core::compare::{Change, Kind, compare};
 use dsm_core::exclude::Exclusions;
-use dsm_core::export::{Report, format_size as human, write_csv};
+use dsm_core::export::{Report, format_size as human, format_time, write_csv};
 use dsm_core::fast::{FastDisk, FastError, FastSource};
 use dsm_core::path::WinPath;
 use dsm_core::platform::{ScanPlatform, VolumeProvider};
+use dsm_core::saved::{self, About};
 use dsm_core::scan::{CancelToken, Phase, Scan, ScanOptions, ScanSummary};
 use dsm_core::stats;
 use dsm_core::tree::{NodeId, SizeMode, Tree, flag};
@@ -33,6 +35,8 @@ enum Command {
     Drives,
     /// Scan drives or folders
     Scan(ScanArgs),
+    /// Show what changed between two saved scans
+    Compare(CompareArgs),
 }
 
 #[derive(Args)]
@@ -68,6 +72,26 @@ struct ScanArgs {
     /// Write one row per item to this new file
     #[arg(long, value_name = "FILE")]
     csv: Option<PathBuf>,
+    /// Save the whole scan to this new file, to open or compare it later
+    #[arg(long, value_name = "FILE")]
+    save: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct CompareArgs {
+    /// The older file, written by `dsm scan --save` or by the window
+    old: PathBuf,
+    /// The newer file
+    new: PathBuf,
+    /// Which size to compare
+    #[arg(long, value_enum, default_value = "allocated")]
+    size: Mode,
+    /// How many levels of folders to show
+    #[arg(long, default_value_t = 4)]
+    depth: usize,
+    /// How many entries to show in each folder and list
+    #[arg(long, default_value_t = 10)]
+    top: usize,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -76,12 +100,22 @@ enum Mode {
     Logical,
 }
 
+impl From<Mode> for SizeMode {
+    fn from(m: Mode) -> Self {
+        match m {
+            Mode::Allocated => Self::Allocated,
+            Mode::Logical => Self::Logical,
+        }
+    }
+}
+
 pub fn main() -> ExitCode {
     let cli = Cli::parse();
     dsm_windows::show_cloud_placeholders();
     let result = match cli.command {
         Command::Drives => drives(),
         Command::Scan(a) => scan(&a),
+        Command::Compare(a) => compare_files(&a),
     };
     result.unwrap_or_else(|e| {
         // A closed pipe, as in `dsm scan C:\ | more`, is not a failure.
@@ -146,10 +180,7 @@ fn fast(folders: &[WinPath], cancel: &CancelToken) -> Option<Arc<dyn ScanPlatfor
 }
 
 fn scan(a: &ScanArgs) -> Result<ExitCode, Box<dyn Error>> {
-    let mode = match a.size {
-        Mode::Allocated => SizeMode::Allocated,
-        Mode::Logical => SizeMode::Logical,
-    };
+    let mode = a.size.into();
     let folders: Vec<WinPath> =
         a.folders.iter().map(|f| WinPath::from_wide(&f.encode_wide().collect::<Vec<_>>())).collect();
     let options = ScanOptions { threads: a.threads, exclusions: Exclusions::new(&a.exclude)? };
@@ -161,6 +192,7 @@ fn scan(a: &ScanArgs) -> Result<ExitCode, Box<dyn Error>> {
     dsm_windows::cancel_on_ctrl_c(cancel.clone());
     let start = Instant::now();
     let platform = if a.fast { fast(&folders, &cancel) } else { None };
+    let is_fast = platform.is_some();
     let before = start.elapsed();
     let scan = Scan::start(platform.unwrap_or_else(|| Arc::new(Windows)), &folders, options, cancel)?;
     let live = std::io::stderr().is_terminal();
@@ -195,6 +227,22 @@ fn scan(a: &ScanArgs) -> Result<ExitCode, Box<dyn Error>> {
     if let Some(mut f) = csv {
         write_csv(&tree, &mut f)?;
         f.flush()?;
+    }
+    if let Some(path) = &a.save {
+        if summary.cancelled {
+            return Err("a scan that was stopped is not saved".into());
+        }
+        let now = std::time::UNIX_EPOCH.elapsed()?.as_secs() as i64;
+        let about = About {
+            taken: (now + 11_644_473_600) * 10_000_000,
+            milliseconds: summary.elapsed.as_millis() as u64,
+            unconfirmed_sizes: summary.unconfirmed_sizes,
+            fast: is_fast,
+            exclusions: a.exclude.clone(),
+            ..Default::default()
+        };
+        saved::create_new(path, |out| saved::write(&tree, &about, out))
+            .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
     }
     Ok(if summary.cancelled { ExitCode::from(3) } else { ExitCode::SUCCESS })
 }
@@ -272,6 +320,51 @@ fn print(t: &Tree, s: &ScanSummary, a: &ScanArgs, mode: SizeMode) -> std::io::Re
         }
     }
     out.flush()
+}
+
+fn compare_files(a: &CompareArgs) -> Result<ExitCode, Box<dyn Error>> {
+    let open = |p: &Path| saved::open(p).map_err(|e| format!("cannot open {}: {e}", p.display()));
+    let ((old, old_tree), (new, new_tree)) = (open(&a.old)?, open(&a.new)?);
+    let c = compare(&old_tree, &new_tree, a.size.into()).ok_or("these scans have no drive or folder in common")?;
+    let mut out = BufWriter::new(std::io::stdout().lock());
+    writeln!(out, "From {} to {} (UTC)", format_time(old.taken), format_time(new.taken))?;
+    for d in &c.other_drives {
+        writeln!(out, "Note: {d} was another drive in the older scan.")?;
+    }
+    for d in &c.only_once {
+        writeln!(out, "Note: only one of the scans contains {d}.")?;
+    }
+    if old.exclusions != new.exclusions || old.fast != new.fast {
+        writeln!(out, "Note: the scans were made in different ways, so some differences may not be real.")?;
+    }
+    writeln!(out, "\n{:>12} {:>12} {:>12}", "Before", "After", "Change")?;
+    let mut stack: Vec<(u32, usize)> = c.roots.iter().rev().map(|r| (*r, 0)).collect();
+    while let Some((i, level)) = stack.pop() {
+        let Some(x) = c.changes.get(i as usize) else { continue };
+        write_change(&mut out, x, &x.name, level)?;
+        if level < a.depth {
+            stack.extend(x.inside.iter().take(a.top).rev().map(|i| (*i, level + 1)));
+        }
+    }
+    writeln!(out, "\nFiles with the largest changes")?;
+    for x in c.files.iter().take(a.top) {
+        write_change(&mut out, x, &x.path, 0)?;
+    }
+    out.flush()?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn write_change(out: &mut impl Write, x: &Change, name: &str, level: usize) -> std::io::Result<()> {
+    let d = x.difference();
+    let change = format!("{}{}", if d < 0 { "-" } else { "+" }, human(d.unsigned_abs()));
+    let (name, note) = match x.kind {
+        Kind::New => (name.to_owned(), " (new)"),
+        Kind::Gone => (name.to_owned(), " (gone)"),
+        Kind::Rest(n) => (format!("{n} items with smaller changes"), ""),
+        Kind::Changed if x.uncertain => (name.to_owned(), " (not fully readable in both scans)"),
+        Kind::Changed => (name.to_owned(), ""),
+    };
+    writeln!(out, "{:>12} {:>12} {change:>12}  {}{name}{note}", human(x.before), human(x.after), "  ".repeat(level))
 }
 
 fn folder(

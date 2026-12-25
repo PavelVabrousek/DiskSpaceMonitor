@@ -29,6 +29,42 @@ pub const FAST_FALLBACK: &str = "If you say no, or if it does not work, the stan
 pub const FAST_CONTINUE: &str = "Continue";
 pub const FAST_STANDARD: &str = "Standard scan";
 pub const FAST_WAITING: &str = "Waiting for administrator rights…";
+pub const SCANS: &str = "Saved scans";
+pub const SCANS_HINT: &str = "Save a scan now and compare it with a later one to see what grew. A saved scan holds names, sizes and dates, never contents, and stays on this computer.";
+pub const SAVE_SCAN: &str = "Save this scan";
+pub const SCAN_SAVED: &str = "The scan is saved.";
+pub const ALREADY_SAVED: &str = "This scan was opened from a file";
+pub const SCAN_FIRST: &str = "Needs a finished scan";
+pub const EXPORT: &str = "Export";
+pub const EXPORT_CSV: &str = "Export all items (CSV)…";
+pub const EXPORT_CSV_HINT: &str = "One row for every file and folder, for a spreadsheet";
+pub const EXPORT_JSON: &str = "Export summary (JSON)…";
+pub const EXPORT_JSON_HINT: &str = "Totals, file types, the 1,000 largest files and what could not be read";
+pub const NO_SCANS: &str = "No saved scans yet";
+pub const OPEN_SAVED: &str = "Open scan";
+pub const COMPARE: &str = "Compare";
+pub const COMPARE_HOW: &str = "Scan a drive or open a saved scan first, then compare it with this one";
+pub const SCANS_FOLDER: &str = "Open folder";
+pub const SCANS_FOLDER_HINT: &str = "To delete saved scans you no longer need";
+pub const SAVING: &str = "Saving the scan…";
+pub const OPENING: &str = "Opening the scan…";
+pub const EXPORTING: &str = "Exporting…";
+pub const COMPARING: &str = "Comparing…";
+pub const STOPPED_UNEXPECTEDLY: &str = "This stopped unexpectedly";
+pub const NOTHING_IN_COMMON: &str = "These scans have no drive or folder in common";
+pub const BEFORE: &str = "Before";
+pub const AFTER: &str = "After";
+pub const CHANGE: &str = "Change";
+pub const GROWN_FIRST: &str = "What grew";
+pub const SHRUNK_FIRST: &str = "What shrank";
+pub const CHANGED_FILES: &str = "Files with the largest changes";
+pub const NEW_ITEM: &str = "new";
+pub const GONE_ITEM: &str = "gone";
+pub const UNCERTAIN: &str = "not fully readable in both scans";
+pub const OTHER_EXCLUSIONS: &str = "The scans left out different items, so some differences may not be real.";
+pub const OTHER_KIND: &str = "One of these is a fast scan. It also shows folders that the standard scan cannot open, so some differences may not be real.";
+pub const READ_SETTINGS: &str = "Read the settings";
+pub const KEEP_SETTINGS: &str = "Save the settings";
 pub const DRIVES: &str = "Drives";
 pub const STOP: &str = "Stop";
 pub const RESCAN: &str = "Rescan";
@@ -96,7 +132,7 @@ pub const RESCAN_FOLDER: &str = "Rescan this folder";
 pub const EXCLUDE: &str = "Exclude";
 pub const EXCLUSIONS: &str = "Exclusions";
 pub const EXCLUSIONS_HINT: &str = "Names such as *.iso, or paths such as C:\\Games";
-pub const EXCLUSIONS_LATER: &str = "Changes here apply to the next scan.";
+pub const EXCLUSIONS_LATER: &str = "Changes here apply to the next scan, and stay until you remove them.";
 pub const ADD: &str = "Add";
 pub const REMOVE: &str = "Remove";
 pub const SKIPPED_TITLE: &str = "Folders that could not be read";
@@ -613,6 +649,46 @@ pub fn fast_read(records: u64) -> String {
 
 pub fn no_fast_scan(why: &str) -> String {
     format!("This is the standard scan, because the fast scan did not work: {why}")
+}
+
+pub fn exported(path: &str) -> String {
+    format!("Exported to {path}")
+}
+
+pub fn file_exists(path: &str) -> String {
+    format!("{path} exists already and was not changed. Please choose another name.")
+}
+
+pub fn saved_facts(size: &str, files: u64) -> String {
+    format!("{size}, {} files", thousands(files))
+}
+
+pub fn saved_from(taken: &str) -> String {
+    format!("Saved scan from {taken}, only for viewing")
+}
+
+pub fn exclusions_apply(n: usize) -> String {
+    if n == 1 { "1 exclusion applies to every scan".into() } else { format!("{n} exclusions apply to every scan") }
+}
+
+pub fn compared(before: &str, after: &str) -> String {
+    format!("{before} compared with {after}")
+}
+
+pub fn compared_total(change: &str, before: &str, after: &str) -> String {
+    format!("{change} ({before} before, {after} after)")
+}
+
+pub fn small_changes(n: u64) -> String {
+    format!("{} items with smaller changes", thousands(n))
+}
+
+pub fn other_drive(drives: &str) -> String {
+    format!("{drives} was another drive in the older scan.")
+}
+
+pub fn only_once(names: &str) -> String {
+    format!("Only one of the scans contains {names}, so it is left out here.")
 }
 
 #[cfg(test)]

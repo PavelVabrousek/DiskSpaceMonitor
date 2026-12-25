@@ -3,9 +3,10 @@
 use crate::handle::error;
 use dsm_core::path::WinPath;
 use dsm_core::platform::SysError;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{FILETIME, HWND};
 use windows::Win32::System::Com::*;
-use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime};
+use windows::Win32::UI::Shell::Common::{COMDLG_FILTERSPEC, ITEMIDLIST};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW, SW_SHOWNORMAL};
 use windows::core::{PCWSTR, w};
@@ -99,4 +100,42 @@ pub fn pick_folder() -> Option<WinPath> {
         }
     })
     .flatten()
+}
+
+/// Only asks for a name. The dialog must not offer to replace a file, because this app never
+/// does that.
+pub fn pick_new_file(name: &str, ending: &str) -> Option<WinPath> {
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (name, ending, pattern) = (wide(name), wide(ending), wide(&format!("*.{ending}")));
+    on_shell_thread(|| {
+        // SAFETY: COM is ready on this thread. All texts end with NUL and outlive the dialog. The
+        // returned text is copied before it is freed.
+        unsafe {
+            let dialog: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL).ok()?;
+            dialog.SetOptions(FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOREADONLYRETURN).ok()?;
+            let kind = COMDLG_FILTERSPEC { pszName: PCWSTR(pattern.as_ptr()), pszSpec: PCWSTR(pattern.as_ptr()) };
+            dialog.SetFileTypes(&[kind]).ok()?;
+            dialog.SetDefaultExtension(PCWSTR(ending.as_ptr())).ok()?;
+            dialog.SetFileName(PCWSTR(name.as_ptr())).ok()?;
+            dialog.Show(None).ok()?;
+            let name = dialog.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let path = WinPath::from_wide(name.as_wide());
+            CoTaskMemFree(Some(name.0.cast()));
+            Some(path)
+        }
+    })
+    .flatten()
+}
+
+/// Uses the rules for summer time of that day, not of today.
+pub fn local_time(ticks: i64) -> Option<i64> {
+    let t = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    let (mut utc, mut local, mut out) = (Default::default(), Default::default(), FILETIME::default());
+    // SAFETY: all pointers lead to local values. No time zone means the current one.
+    unsafe {
+        FileTimeToSystemTime(&t, &mut utc).ok()?;
+        SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).ok()?;
+        SystemTimeToFileTime(&local, &mut out).ok()?;
+    }
+    Some(i64::from(out.dwHighDateTime) << 32 | i64::from(out.dwLowDateTime))
 }

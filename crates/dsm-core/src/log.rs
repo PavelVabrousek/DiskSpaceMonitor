@@ -92,6 +92,15 @@ pub fn unfinished(path: &Path) -> io::Result<Vec<Line>> {
     Ok(open)
 }
 
+/// The other files of the app are next to the action log.
+pub fn settings_path(log: &Path) -> PathBuf {
+    log.with_file_name("settings.json")
+}
+
+pub fn scans_folder(log: &Path) -> PathBuf {
+    log.with_file_name("scans")
+}
+
 /// `%LOCALAPPDATA%\DiskSpaceMonitor\actions.jsonl`
 pub fn default_path(local_app_data: &Path) -> PathBuf {
     local_app_data.join("DiskSpaceMonitor").join("actions.jsonl")

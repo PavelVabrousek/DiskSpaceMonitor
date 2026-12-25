@@ -79,6 +79,10 @@ pub fn filters(ui: &mut Ui, s: &mut Session) {
 pub fn status(ui: &mut Ui, s: &Session, notice: Option<&str>, show_skipped: &mut bool) {
     let p = palette(ui);
     ui.horizontal(|ui| {
+        if let Some(taken) = &s.saved {
+            ui.colored_label(p.warning, text::saved_from(taken));
+            ui.separator();
+        }
         if s.is_busy() {
             ui.spinner();
             ui.label(match s.progress.phase() {

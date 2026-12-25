@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cleanup;
+pub mod compare;
 pub mod copy;
 pub mod duplicates;
 pub mod exclude;
@@ -19,7 +20,9 @@ pub mod path;
 pub mod platform;
 pub mod protect;
 pub mod restore;
+pub mod saved;
 pub mod scan;
+pub mod settings;
 pub mod stats;
 pub mod tree;
 pub mod treemap;

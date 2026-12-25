@@ -3,10 +3,12 @@
 use crate::backup;
 use crate::cleaning::{Cleaning, Stage, Work};
 use crate::reclaim::{Finds, Page, PlaceStage};
+use crate::scans;
 use crate::session::Session;
 use crate::views::fast::{self, FastScan, Reading};
 use crate::views::{
-    Action, ListState, backup as backup_view, bars, bin, choose, cleanup, largest, map, reclaim, start, tree, types,
+    Action, ListState, backup as backup_view, bars, bin, choose, cleanup, compare, largest, map, reclaim,
+    scans as scans_view, start, tree, types,
 };
 use crate::{style, text};
 use dsm_core::cleanup::known::{Known, Measured, PlaceReport, look};
@@ -23,6 +25,7 @@ use dsm_core::platform::{
 use dsm_core::protect::Places;
 use dsm_core::restore::RestoreTo;
 use dsm_core::scan::{CancelToken, Phase};
+use dsm_core::settings::{Settings, Theme};
 use dsm_core::tree::{NodeId, SizeMode};
 use eframe::egui::{
     self, Align, Button, CentralPanel, Context, Event, Frame, Key, Layout, Margin, Modifiers, Panel, ScrollArea,
@@ -61,6 +64,7 @@ enum Message {
     Folder(WinPath),
     /// The file table, for the request with this number.
     Table(u64, Box<Result<Table, FastError>>),
+    Scans(Box<scans::Answer>),
     Failed(String),
     Reviewed(u64, Option<ReviewedPlan>),
     Cleaned(CleanupReport),
@@ -91,6 +95,11 @@ pub struct App {
     start_error: Option<String>,
     session: Option<Session>,
     fast: Option<FastScan>,
+    scans: scans::State,
+    comparison: Option<scans::Page>,
+    /// The last settings in the file, and since when they differ from those in use.
+    stored: Settings,
+    unsaved_since: Option<Instant>,
     /// Counts reads of a file table, so a cancelled one is not taken for the current one.
     fast_number: u64,
 
@@ -121,7 +130,7 @@ impl App {
     pub fn new(ctx: &Context, system: System) -> Self {
         style::install(ctx);
         let (sender, messages) = channel();
-        let app = Self {
+        let mut app = Self {
             system,
             ctx: ctx.clone(),
             sender,
@@ -131,6 +140,10 @@ impl App {
             session: None,
             fast: None,
             fast_number: 0,
+            scans: scans::State::default(),
+            comparison: None,
+            stored: Settings::default(),
+            unsaved_since: None,
             mode: SizeMode::default(),
             theme: ThemePreference::System,
             exclusions: Vec::new(),
@@ -151,6 +164,7 @@ impl App {
             unfinished: Vec::new(),
             closing: false,
         };
+        app.load_settings();
         app.load_drives();
         if let Some(path) = app.system.log.clone() {
             app.in_background(move || match log::unfinished(&path) {
@@ -219,17 +233,165 @@ impl App {
     fn scan_with(&mut self, disk: Arc<dyn ScanPlatform>, folders: Vec<WinPath>) {
         match Session::start(disk, &self.ctx, folders, &self.exclusions, self.mode) {
             Ok(s) => {
-                self.session = Some(s);
-                self.start_error = None;
-                self.notice = None;
-                self.show_skipped = false;
-                (self.tree, self.largest, self.types) = Default::default();
-                self.map = map::MapState::default();
-                self.tree.take_focus = true;
+                self.show_session(s);
             }
             Err(e) => {
                 self.session = None;
                 self.start_error = Some(e);
+            }
+        }
+    }
+
+    fn show_session(&mut self, s: Session) {
+        self.session = Some(s);
+        self.comparison = None;
+        self.start_error = None;
+        self.notice = None;
+        self.show_skipped = false;
+        (self.tree, self.largest, self.types) = Default::default();
+        self.map = map::MapState::default();
+        self.tree.take_focus = true;
+    }
+
+    // ---- settings ------------------------------------------------------------------
+
+    fn load_settings(&mut self) {
+        let Some(log) = &self.system.log else { return };
+        match Settings::load(&log::settings_path(log)) {
+            Ok(s) => {
+                self.mode = s.size;
+                self.theme = match s.theme {
+                    Theme::System => ThemePreference::System,
+                    Theme::Light => ThemePreference::Light,
+                    Theme::Dark => ThemePreference::Dark,
+                };
+                if s.theme != Theme::System {
+                    self.ctx.set_theme(self.theme);
+                }
+                self.ctx.set_zoom_factor(s.zoom_percent as f32 / 100.0);
+                self.exclusions.clone_from(&s.exclusions);
+                self.stored = s;
+            }
+            // The file stays as it is until the user changes a setting.
+            Err(e) => self.start_error = Some(text::could_not(text::READ_SETTINGS, &e.to_string())),
+        }
+    }
+
+    fn settings(&self) -> Settings {
+        Settings {
+            size: self.mode,
+            theme: match self.theme {
+                ThemePreference::System => Theme::System,
+                ThemePreference::Light => Theme::Light,
+                ThemePreference::Dark => Theme::Dark,
+            },
+            zoom_percent: (self.ctx.zoom_factor() * 100.0).round() as u32,
+            exclusions: self.exclusions.clone(),
+        }
+    }
+
+    /// Writes changed settings after a moment without further changes, or `now`.
+    fn keep_settings(&mut self, now: bool) {
+        let s = self.settings();
+        if s == self.stored {
+            self.unsaved_since = None;
+            return;
+        }
+        let since = *self.unsaved_since.get_or_insert_with(Instant::now);
+        let wait = Duration::from_millis(500);
+        if !now && since.elapsed() < wait {
+            self.ctx.request_repaint_after(wait);
+            return;
+        }
+        self.unsaved_since = None;
+        if let Some(log) = &self.system.log
+            && let Err(e) = s.save(&log::settings_path(log))
+        {
+            self.notice = Some((text::could_not(text::KEEP_SETTINGS, &e.to_string()), Instant::now()));
+        }
+        // Without this, a failure would come back in every frame.
+        self.stored = s;
+    }
+
+    // ---- saved scans ---------------------------------------------------------------
+
+    fn scans_job(&mut self, working: &'static str, writing: bool, work: crate::reclaim::Work<scans::Answer>) {
+        self.scans.working = Some(working);
+        self.scans.writing = writing;
+        self.scans.message = None;
+        self.in_background(move || {
+            // Whatever goes wrong, the window must get an answer.
+            let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+            let failed = |_| scans::Answer::Failed(text::STOPPED_UNEXPECTEDLY.into());
+            Some(Message::Scans(Box::new(done.unwrap_or_else(failed))))
+        });
+    }
+
+    fn load_scans(&mut self) {
+        let work = scans::list(&self.system);
+        self.in_background(move || Some(Message::Scans(Box::new(work()))));
+    }
+
+    fn scans_request(&mut self, r: scans_view::Request) {
+        use scans_view::Request as R;
+        let shown = self.session.as_ref().filter(|s| s.is_complete());
+        match (r, shown) {
+            (R::Open(path), _) => self.scans_job(text::OPENING, false, scans::open(path)),
+            (R::Save, Some(s)) => {
+                let work = scans::save(s, &self.system);
+                self.scans_job(text::SAVING, true, work);
+            }
+            (R::Export(f), Some(s)) => {
+                let work = scans::export(s, &self.system, f, self.mode);
+                self.scans_job(text::EXPORTING, true, work);
+            }
+            (R::Compare(path), Some(s)) => {
+                let work = scans::compare_with(s, &self.system, path);
+                self.scans_job(text::COMPARING, false, work);
+            }
+            (R::ShowFolder, _) => {
+                let (shell, log) = (self.system.shell.clone(), self.system.log.clone());
+                self.in_background(move || {
+                    let folder = log::scans_folder(&log?);
+                    let done = std::fs::create_dir_all(&folder).map_err(|e| e.to_string());
+                    let open = |()| shell.open(&WinPath::from(folder.to_str()?)).err().map(|e| e.to_string());
+                    let e = done.map_or_else(Some, open)?;
+                    Some(Message::Scans(Box::new(scans::Answer::Failed(text::could_not(text::SCANS_FOLDER, &e)))))
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn scans_answer(&mut self, a: scans::Answer) {
+        use scans::Answer as A;
+        if !matches!(a, A::List(_)) {
+            self.scans.working = None;
+            self.scans.writing = false;
+        }
+        match a {
+            A::List(Ok(l)) => self.scans.list = Some(l),
+            A::List(Err(e)) => {
+                self.scans.list = Some(Vec::new());
+                self.scans.message = Some(e);
+            }
+            A::Written(m) => {
+                self.scans.message = m;
+                self.load_scans();
+            }
+            A::Failed(e) => self.scans.message = Some(e),
+            A::Opened(o) => {
+                let (about, tree) = *o;
+                let taken = scans::local(&*self.system.shell, about.taken);
+                if let Some(s) = &self.session {
+                    s.stop();
+                }
+                self.show_session(Session::from_saved(&self.ctx, about, tree, taken, self.mode));
+                self.scans.open = false;
+            }
+            A::Compared(p) => {
+                self.comparison = Some(*p);
+                self.scans.open = false;
             }
         }
     }
@@ -239,6 +401,8 @@ impl App {
         self.session.as_ref().map_or(self.drives.is_some(), Session::is_settled)
             && (!self.bins.open || self.bins.bins.is_some())
             && self.backup.is_settled()
+            && self.scans.working.is_none()
+            && (!self.scans.open || self.scans.list.is_some())
             && self.fast.as_ref().is_none_or(|f| f.reading.is_none())
     }
 
@@ -302,6 +466,7 @@ impl App {
             match m {
                 Message::Drives(v) => self.drives = Some(start::drives(v)),
                 Message::Folder(f) => self.scan(vec![f]),
+                Message::Scans(a) => self.scans_answer(*a),
                 Message::Table(n, t) => self.received_table(n, *t),
                 Message::Reviewed(n, plan) => {
                     if let Some(s) = &mut self.session {
@@ -466,7 +631,8 @@ impl App {
     }
 
     fn open_reclaim(&mut self) {
-        let Some(s) = &mut self.session else { return };
+        self.comparison = None;
+        let Some(s) = self.session.as_mut().filter(|s| s.can_change()) else { return };
         s.reclaim.open = true;
         s.reclaim.page = Page::Cards;
         self.load_finds();
@@ -572,7 +738,7 @@ impl App {
                 return;
             }
             Action::Cleanup(n) => {
-                if s.is_busy() || s.cleaning.is_running() {
+                if !s.can_change() || s.cleaning.is_running() {
                     return;
                 }
                 let c = &mut s.cleaning;
@@ -596,6 +762,9 @@ impl App {
                 return;
             }
             Action::Exclude(n) => {
+                if !s.can_change() {
+                    return;
+                }
                 let pattern = Exclusions::exactly(&s.path(n));
                 if !self.exclusions.contains(&pattern) {
                     self.exclusions.push(pattern);
@@ -612,7 +781,14 @@ impl App {
 
     fn keys(&mut self, ui: &Ui, actions: &mut Vec<Action>) {
         let Some(s) = &mut self.session else { return };
-        if s.cleaning.open || s.reclaim.open || self.bins.open || self.backup.open || !self.unfinished.is_empty() {
+        if s.cleaning.open
+            || s.reclaim.open
+            || self.bins.open
+            || self.backup.open
+            || self.scans.open
+            || self.comparison.is_some()
+            || !self.unfinished.is_empty()
+        {
             return;
         }
         if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
@@ -645,6 +821,7 @@ impl App {
         let mut open_bins = false;
         let mut open_reclaim = false;
         let mut open_backups = false;
+        let mut open_scans = false;
         let busy = self.session.as_ref().is_some_and(Session::is_busy);
         ui.horizontal(|ui| {
             if let Some(s) = &self.session {
@@ -673,14 +850,16 @@ impl App {
             }
             if let Some(s) = &mut self.session {
                 ui.separator();
-                if ui.selectable_label(!s.reclaim.open, text::EXPLORE).clicked() {
+                let exploring = !s.reclaim.open && self.comparison.is_none();
+                if ui.selectable_label(exploring, text::EXPLORE).clicked() {
+                    self.comparison = None;
                     s.reclaim.open = false;
                 }
-                let free = ui.add_enabled(!s.is_busy(), Button::selectable(s.reclaim.open, text::RECLAIM));
+                let free = ui.add_enabled(s.can_change(), Button::selectable(s.reclaim.open, text::RECLAIM));
                 open_reclaim = free.clicked();
                 ui.separator();
                 let label = text::cleanup_button(s.cleaning.list.nodes().len());
-                if ui.add_enabled(!s.is_busy(), Button::new(label)).clicked() {
+                if ui.add_enabled(s.can_change(), Button::new(label)).clicked() {
                     s.cleaning.open = true;
                 }
             }
@@ -689,6 +868,9 @@ impl App {
             }
             if ui.add_enabled(!busy, Button::new(text::BACKUPS)).clicked() {
                 open_backups = true;
+            }
+            if ui.button(text::SCANS).clicked() {
+                open_scans = true;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.menu_button(text::VIEW, |ui| self.view_menu(ui));
@@ -704,11 +886,16 @@ impl App {
             let job = self.backup.find(&self.system, None);
             self.backup_job(Some(job));
         }
+        if open_scans {
+            self.scans.open = true;
+            self.load_scans();
+        }
         if open_bins {
             self.bins.open = true;
             self.load_bins();
         }
         if close {
+            self.comparison = None;
             // Dropping the session does not wait: its threads notice and end by themselves.
             if let Some(s) = self.session.take() {
                 s.stop();
@@ -797,6 +984,13 @@ impl App {
                 None => {}
             }
         }
+        if self.scans.open {
+            let complete = self.session.as_ref().filter(|s| s.is_complete());
+            let can_save = complete.is_some_and(|s| s.saved.is_none());
+            if let Some(r) = scans_view::show(ctx, &mut self.scans, can_save, complete.is_some()) {
+                self.scans_request(r);
+            }
+        }
         if let Some(r) = self.fast.as_mut().and_then(|f| fast::show(ctx, f)) {
             self.fast_request(r);
         }
@@ -827,7 +1021,11 @@ impl App {
     /// Lets a running cleanup finish its current item before the window closes.
     fn close_carefully(&mut self, ctx: &Context) {
         let running = self.session.as_ref().is_some_and(|s| s.cleaning.is_running() || s.reclaim.is_cleaning())
-            || self.backup.is_running();
+            || self.backup.is_running()
+            || self.scans.writing;
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.keep_settings(true);
+        }
         if ctx.input(|i| i.viewport().close_requested()) && running {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.closing = true;
@@ -917,19 +1115,27 @@ impl eframe::App for App {
             s.update(&ctx);
             s.check_changes(&self.system.disk, &self.exclusions);
         }
+        self.keep_settings(false);
+        if let Some(c) = &mut self.comparison {
+            c.set_mode(self.mode);
+        }
         self.keys(ui, &mut actions);
         Panel::top("toolbar").frame(bar).show(ui, |ui| self.toolbar(ui));
 
         let notice = self.notice.as_ref().map(|n| n.0.as_str());
         if let Some(s) = &mut self.session {
-            if !s.reclaim.open {
+            if !s.reclaim.open && self.comparison.is_none() {
                 Panel::top("filters").frame(bar.fill(p.surface)).show(ui, |ui| bars::filters(ui, s));
             }
             Panel::bottom("status")
                 .frame(bar.inner_margin(Margin::symmetric(10, 3)))
                 .show(ui, |ui| bars::status(ui, s, notice, &mut self.show_skipped));
         }
-        if let Some(s) = self.session.as_mut().filter(|s| s.reclaim.open) {
+        let mut request = None;
+        if let Some(c) = &mut self.comparison {
+            let frame = pane.inner_margin(Margin::symmetric(8, 8));
+            CentralPanel::no_frame().frame(frame).show(ui, |ui| request = compare::show(ui, c));
+        } else if let Some(s) = self.session.as_mut().filter(|s| s.reclaim.open) {
             CentralPanel::no_frame().frame(pane.inner_margin(Margin::symmetric(8, 8))).show(ui, |ui| {
                 match s.reclaim.page {
                     Page::Cards => reclaim::show(ui, s, self.bins.bins.as_ref(), &mut reclaims),
@@ -976,13 +1182,14 @@ impl eframe::App for App {
             });
         } else {
             CentralPanel::no_frame().frame(pane).show(ui, |ui| {
-                match start::show(ui, self.drives.as_mut(), self.start_error.as_deref()) {
+                match start::show(ui, self.drives.as_mut(), self.start_error.as_deref(), self.exclusions.len()) {
                     Some(start::Choice::Scan(folders)) => self.scan(folders),
                     Some(start::Choice::Fast(drive)) => self.fast = Some(FastScan { drive, reading: None }),
                     Some(start::Choice::PickFolder) => {
                         let shell = self.system.shell.clone();
                         self.in_background(move || shell.pick_folder().map(Message::Folder));
                     }
+                    Some(start::Choice::Exclusions) => self.show_exclusions = true,
                     Some(start::Choice::Refresh) => {
                         self.drives = None;
                         self.load_drives();
@@ -990,6 +1197,18 @@ impl eframe::App for App {
                     None => {}
                 }
             });
+        }
+        match request {
+            Some(compare::Request::Close) => self.comparison = None,
+            Some(compare::Request::Copy(p)) => ctx.copy_text(p),
+            Some(compare::Request::ShowInExplorer(p)) => {
+                let shell = self.system.shell.clone();
+                self.in_background(move || {
+                    let e = shell.show_in_explorer(&WinPath::from(p.as_str())).err()?;
+                    Some(Message::Failed(text::could_not(text::SHOW_IN_EXPLORER, &e.to_string())))
+                });
+            }
+            None => {}
         }
         self.windows(&ctx);
         self.dialogs(&ctx);

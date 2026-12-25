@@ -24,6 +24,14 @@ jobs:
           ./target/release/dsm.exe drives
           ./target/release/dsm.exe scan C:\Windows --top 5
           ./target/release/dsm.exe scan C:\ --fast --top 5
+          mkdir grow | Out-Null
+          fsutil file createnew grow\old.bin 3000000
+          ./target/release/dsm.exe scan grow --save old.dsmscan
+          fsutil file createnew grow\new.bin 5000000
+          ./target/release/dsm.exe scan grow --save new.dsmscan
+          $changes = ./target/release/dsm.exe compare old.dsmscan new.dsmscan | Out-String
+          $changes
+          if ($changes -notmatch 'new\.bin \(new\)' -or $changes -match 'old\.bin') { exit 1 }
   dependencies:
     runs-on: ubuntu-latest
     timeout-minutes: 10

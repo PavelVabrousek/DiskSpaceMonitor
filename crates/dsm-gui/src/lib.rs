@@ -8,6 +8,7 @@ mod app;
 mod backup;
 mod cleaning;
 mod reclaim;
+mod scans;
 mod session;
 mod style;
 mod text;

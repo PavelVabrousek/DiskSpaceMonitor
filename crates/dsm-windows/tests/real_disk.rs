@@ -375,3 +375,13 @@ fn the_fast_scan_agrees_about_windows() {
     println!("{} items, {} in the fast scan, {wrong} differ", want.len(), got.len());
     assert!(want.len() > 50_000 && wrong * 1000 < want.len());
 }
+
+#[test]
+fn local_times_match_windows() {
+    // One time in winter and one in summer, because the offset differs in many places.
+    for ticks in [134_116_128_000_000_000_i64, 134_272_512_000_000_000] {
+        let script = format!("[DateTime]::FromFileTimeUtc({ticks}).ToLocalTime().Ticks - 504911232000000000");
+        let out = Command::new("powershell").args(["-NoProfile", "-Command", &script]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), Windows.local_time(ticks).to_string());
+    }
+}

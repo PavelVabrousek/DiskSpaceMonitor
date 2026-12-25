@@ -24,6 +24,7 @@ pub enum Choice {
     Fast(VolumeInfo),
     PickFolder,
     Refresh,
+    Exclusions,
 }
 
 /// Marks drives that repeat the figures of an earlier one, as cloud drives often do.
@@ -37,7 +38,7 @@ pub fn drives(found: Vec<VolumeInfo>) -> Vec<Drive> {
     out
 }
 
-pub fn show(ui: &mut Ui, drives: Option<&mut Vec<Drive>>, error: Option<&str>) -> Option<Choice> {
+pub fn show(ui: &mut Ui, drives: Option<&mut Vec<Drive>>, error: Option<&str>, exclusions: usize) -> Option<Choice> {
     let mut choice = None;
     let p = palette(ui);
     let width = ui.available_width().min(680.0);
@@ -77,6 +78,9 @@ pub fn show(ui: &mut Ui, drives: Option<&mut Vec<Drive>>, error: Option<&str>) -
                         choice = Some(Choice::Refresh);
                     }
                 });
+                if exclusions > 0 && ui.link(text::exclusions_apply(exclusions)).clicked() {
+                    choice = Some(Choice::Exclusions);
+                }
             });
         });
     });
