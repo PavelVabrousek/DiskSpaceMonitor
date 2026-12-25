@@ -76,6 +76,23 @@ fn approval_needs_the_figures_that_were_shown() {
 }
 
 #[test]
+fn success_counts_only_if_the_item_is_gone() {
+    for method in [Method::Recycle, Method::Delete] {
+        for (size, outcome) in [
+            // Still the same file.
+            (8000, Outcome::Skipped(Problem::NotGone)),
+            // A program created a new one at once.
+            (1, Outcome::Removed),
+        ] {
+            let t = Test::new(Disk::sample());
+            let plan = t.plan(&[r"C:\Data\big.iso"]);
+            t.disk.0.lock().unwrap().comes_back = Some(size);
+            assert_eq!(t.run(plan, method).results[0].outcome, outcome);
+        }
+    }
+}
+
+#[test]
 fn anything_that_changed_is_skipped() {
     type Change = fn(&Disk);
     let cases: [(&str, Change, Problem); 7] = [

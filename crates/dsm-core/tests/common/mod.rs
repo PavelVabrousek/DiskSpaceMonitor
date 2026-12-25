@@ -46,6 +46,8 @@ pub struct State {
     pub real: BTreeMap<String, String>,
     pub in_use: Vec<String>,
     pub no_bin: bool,
+    /// Removing succeeds, but the item stays or comes back with this size.
+    pub comes_back: Option<u64>,
     /// Runs when the first item was removed.
     pub after_first: Option<CancelToken>,
     /// Paths that were opened to read contents.
@@ -179,7 +181,11 @@ impl Held<'_> {
         let inside = format!("{}\\", self.path);
         let open = |g: &String| *g == self.path || g.starts_with(&inside);
         assert!(!s.guarded.iter().any(open), "the copy that should stay was touched");
+        let old = s.items[&self.path];
         s.items.retain(|k, _| *k != self.path && !k.starts_with(&inside));
+        if let Some(size) = s.comes_back {
+            s.items.insert(self.path.clone(), Item { size, ..old });
+        }
         if let Some(c) = &s.after_first {
             c.cancel();
         }

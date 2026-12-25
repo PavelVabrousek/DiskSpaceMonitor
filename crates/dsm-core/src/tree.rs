@@ -292,6 +292,17 @@ impl Tree {
         });
     }
 
+    /// Takes over what the folder now says about a file.
+    pub(crate) fn update_file(&mut self, n: NodeId, e: &RawEntry) {
+        self.set_sizes(n, e.logical, e.allocated);
+        let i = n.index();
+        (self.attributes[i], self.modified[i], self.file_id[i]) = (e.attributes, e.modified, e.file_id as u64);
+        match (e.file_id >> 64) as u64 {
+            0 => self.wide_ids.remove(&n.0),
+            high => self.wide_ids.insert(n.0, high),
+        };
+    }
+
     fn set_flag(&mut self, n: NodeId, f: u16) {
         self.flags[n.index()] |= f;
     }
@@ -401,6 +412,10 @@ impl Tree {
 
     /// Replaces the contents of `folder` with those of the first root in `new`.
     pub(crate) fn replace_folder(&mut self, folder: NodeId, new: &Self) -> Result<(), TooLarge> {
+        // It was removed while it was being read.
+        if self.has(folder, flag::REMOVED) {
+            return Ok(());
+        }
         let old: Vec<NodeId> = self.descendants(folder).collect();
         for n in &old {
             self.set_flag(*n, flag::REMOVED);

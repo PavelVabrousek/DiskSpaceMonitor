@@ -5,13 +5,13 @@ use crate::reclaim::{Reclaim, now};
 use crate::text;
 use crate::worker::*;
 use dsm_core::cleanup::backup::{BackupOutcome, BackupReport};
-use dsm_core::cleanup::{CleanupReport, Outcome};
+use dsm_core::cleanup::{CleanupReport, Outcome, Problem};
 use dsm_core::exclude::Exclusions;
 use dsm_core::export::{format_size, format_time};
 use dsm_core::filter::{Filter, TICKS_PER_DAY};
 use dsm_core::path::WinPath;
 use dsm_core::platform::ScanPlatform;
-use dsm_core::scan::{CancelToken, Phase, Progress, Scan, ScanError, ScanOptions, ScanSummary, rescan};
+use dsm_core::scan::{CancelToken, Phase, Progress, Scan, ScanError, ScanOptions, ScanSummary, recheck};
 use dsm_core::stats::{Category, DriveBalance, drive_balance};
 use dsm_core::tree::{NodeId, SizeMode, Totals, Tree, flag};
 use eframe::egui::Context;
@@ -50,6 +50,21 @@ pub struct Reveal {
 enum Job {
     Scan(Scan),
     Rescan(JoinHandle<Result<ScanSummary, ScanError>>),
+}
+
+/// What a removal may have changed on the disk.
+enum Check {
+    /// Only this item, if the scan contains it.
+    Item(WinPath),
+    /// This folder, or the nearest known one around it.
+    Around(WinPath),
+    /// The Recycle Bin of a drive, given by its root.
+    Bin(WinPath),
+}
+
+/// True if the scan shows something else than the disk.
+fn is_outdated(p: &Problem) -> bool {
+    matches!(p, Problem::Changed | Problem::Missing | Problem::NotGone)
 }
 
 pub struct Session {
@@ -91,10 +106,12 @@ pub struct Session {
     pub skipped: Vec<String>,
     pub cleaning: Cleaning,
     pub reclaim: Reclaim,
-    /// Folders to read again after a cleanup removed only a part.
-    to_rescan: Vec<NodeId>,
+    /// What to compare with the disk after something was removed or restored.
+    to_check: Vec<Check>,
     /// The figures of the drive are older than the last cleanup and would not add up.
     drive_outdated: bool,
+    /// They cannot be corrected without a new scan.
+    drive_unknown: bool,
     pub totals: Totals,
 }
 
@@ -149,8 +166,9 @@ impl Session {
             skipped: Vec::new(),
             cleaning: Cleaning::default(),
             reclaim: Reclaim::default(),
-            to_rescan: Vec::new(),
+            to_check: Vec::new(),
             drive_outdated: false,
+            drive_unknown: false,
             totals: Totals::default(),
         })
     }
@@ -159,10 +177,16 @@ impl Session {
         self.job.is_some()
     }
 
+    /// Whether the sizes were compared with the disk after the last removal. `None` if that was
+    /// stopped or failed.
+    pub fn sizes_checked(&self) -> Option<bool> {
+        if self.is_busy() || !self.to_check.is_empty() { Some(false) } else { (!self.drive_outdated).then_some(true) }
+    }
+
     /// True if nothing is running and all views show the current state.
     pub fn is_settled(&self) -> bool {
         self.job.is_none()
-            && self.to_rescan.is_empty()
+            && self.to_check.is_empty()
             && self.reclaim.is_settled()
             && !matches!(self.cleaning.stage, Stage::Reviewing(_) | Stage::Running { .. })
             && self.layout.as_ref().is_some_and(|l| l.number == self.layout_wanted)
@@ -173,7 +197,13 @@ impl Session {
         self.cancel.cancel();
     }
 
+    /// Reads one folder again.
     pub fn rescan(&mut self, platform: Arc<dyn ScanPlatform>, folder: NodeId, exclusions: &[String]) {
+        let path = self.path(folder);
+        self.check_on_disk(platform, vec![path], exclusions);
+    }
+
+    fn check_on_disk(&mut self, platform: Arc<dyn ScanPlatform>, paths: Vec<WinPath>, exclusions: &[String]) {
         if self.job.is_some() {
             return;
         }
@@ -188,7 +218,7 @@ impl Session {
         self.progress = Arc::new(Progress::default());
         let (tree, progress, cancel) = (self.tree.clone(), self.progress.clone(), self.cancel.clone());
         let options = ScanOptions { threads: None, exclusions };
-        let run = move || rescan(&*platform, &tree, folder, &options, &progress, &cancel);
+        let run = move || recheck(&*platform, &tree, &paths, &options, &progress, &cancel);
         match std::thread::Builder::new().name("rescan".into()).spawn(run) {
             Ok(h) => self.job = Some(Job::Rescan(h)),
             Err(e) => self.error = Some(e.to_string()),
@@ -365,7 +395,7 @@ impl Session {
             match result {
                 // A stopped rescan leaves the earlier, complete result in place.
                 Ok(s) if first => self.summary = Some(s),
-                Ok(_) => {}
+                Ok(s) => self.drive_outdated &= s.cancelled || !self.to_check.is_empty(),
                 Err(e) => self.error = Some(e.to_string()),
             }
             self.leave_removed();
@@ -434,58 +464,102 @@ impl Session {
         self.reclaim.drop_outdated(&t);
         drop(t);
         if dropped > 0 {
-            self.cleaning.changed();
+            // The result of a cleanup stays on the screen until the user closes it.
+            match std::mem::replace(&mut self.cleaning.stage, Stage::Unchecked) {
+                done @ Stage::Done(_) => {
+                    self.cleaning.version += 1;
+                    self.cleaning.stage = done;
+                }
+                other => {
+                    self.cleaning.stage = other;
+                    self.cleaning.changed();
+                }
+            }
         }
     }
 
     /// Shows the result of a cleanup. The removed items are already out of the tree.
     pub fn cleaned(&mut self, report: CleanupReport) {
-        let partly = report.results.iter().filter(|r| matches!(r.outcome, Outcome::Partly(_)));
-        self.to_rescan.extend(partly.map(|r| r.node));
-        self.cleaning.stage = Stage::Unchecked;
         self.leave_removed();
-        self.cleaning.stage = Stage::Done(report);
-        self.drive_outdated = true;
-        self.after_change();
-    }
-
-    /// Shows the result of a backup that removed its originals.
-    pub fn backed_up(&mut self, report: &BackupReport) {
-        let gone = |o: &BackupOutcome| *o == BackupOutcome::Moved;
-        let partly = |o: &BackupOutcome| matches!(o, BackupOutcome::Partly(_));
-        if !report.results.iter().any(|r| gone(&r.outcome) || partly(&r.outcome)) {
-            return;
-        }
-        let (removed, again) = {
-            let t = self.read();
-            let nodes = |which: &dyn Fn(&BackupOutcome) -> bool| -> Vec<NodeId> {
-                let paths = report.results.iter().filter(|r| which(&r.outcome));
-                paths.filter_map(|r| dsm_core::finds::find(&t, &r.path)).collect()
+        for r in &report.results {
+            let again = match &r.outcome {
+                // A folder that is being read right now may have been listed before.
+                Outcome::Removed => self.job.is_some(),
+                Outcome::Partly(_) => true,
+                Outcome::Skipped(p) => is_outdated(p),
             };
-            (nodes(&gone), nodes(&partly))
-        };
-        self.to_rescan.extend(again);
-        if self.job.is_none() {
-            self.tree.write().unwrap_or_else(PoisonError::into_inner).remove(&removed);
-        }
-        self.cleaning.changed();
-        self.leave_removed();
-        self.drive_outdated = true;
-        self.after_change();
-    }
-
-    /// Reads folders again after a known place was cleaned.
-    pub fn changed_outside(&mut self, folders: &[WinPath]) {
-        let t = self.tree.read().unwrap_or_else(PoisonError::into_inner);
-        for f in folders {
-            // A folder that is new itself shows up in the one around it.
-            let mut around = std::iter::successors(Some(f.clone()), WinPath::parent);
-            if let Some(n) = around.find_map(|p| dsm_core::finds::find(&t, &p))
-                && !self.to_rescan.contains(&n)
-            {
-                self.to_rescan.push(n);
+            if again {
+                self.to_check.push(Check::Item(r.path.clone()));
             }
         }
+        self.check_drives(report.results.iter().map(|r| &r.path));
+        self.cleaning.stage = Stage::Done(report);
+        self.after_change();
+    }
+
+    /// Takes over the result of a backup.
+    pub fn backed_up(&mut self, report: &BackupReport) {
+        let (mut removed, mut touched) = (Vec::new(), Vec::new());
+        for r in &report.results {
+            if matches!(r.outcome, BackupOutcome::Moved | BackupOutcome::Partly(_)) {
+                touched.push(&r.path);
+            }
+            let again = match &r.outcome {
+                BackupOutcome::Copied => false,
+                // A running scan would put the item back or count it wrong, so it is checked later.
+                BackupOutcome::Moved if self.job.is_some() => true,
+                BackupOutcome::Moved => {
+                    removed.push(r.path.clone());
+                    false
+                }
+                BackupOutcome::Partly(_) => true,
+                BackupOutcome::Stayed(v) => v.iter().any(|(_, p)| is_outdated(p)),
+            };
+            if again {
+                self.to_check.push(Check::Item(r.path.clone()));
+            }
+        }
+        // The copies use space on their drive, which may be part of the scan too.
+        if let Some(place) = report.folder.as_ref().and_then(WinPath::parent) {
+            if self
+                .read()
+                .roots()
+                .any(|(_, r)| r.is_volume_root && place.is_within(&r.path) && r.path.is_within(&place))
+            {
+                // Reading a whole drive again takes too long. Its figures stay hidden instead.
+                self.drive_unknown = true;
+            } else {
+                self.to_check.push(Check::Item(place));
+            }
+        }
+        if !removed.is_empty() {
+            let gone: Vec<NodeId> = {
+                let t = self.read();
+                removed.iter().filter_map(|p| dsm_core::finds::find(&t, p)).collect()
+            };
+            self.tree.write().unwrap_or_else(PoisonError::into_inner).remove(&gone);
+            self.cleaning.changed();
+            self.leave_removed();
+        }
+        if !touched.is_empty() {
+            self.check_drives(touched.into_iter());
+        }
+        self.after_change();
+    }
+
+    /// Reads folders again after a known place was cleaned or files were restored.
+    pub fn changed_outside(&mut self, folders: &[WinPath]) {
+        self.to_check.extend(folders.iter().cloned().map(Check::Around));
+        self.check_drives(folders.iter());
+    }
+
+    /// Reads the Recycle Bins of these drives again, and then their free space.
+    pub fn check_drives<'a>(&mut self, items: impl Iterator<Item = &'a WinPath>) {
+        let roots: Vec<WinPath> =
+            self.read().roots().filter(|(_, r)| r.is_volume_root).map(|(_, r)| r.path.clone()).collect();
+        let letter = |p: &WinPath| p.as_bytes().first().map(u8::to_ascii_uppercase);
+        let drives: HashSet<_> = items.map(letter).collect();
+        self.to_check.extend(roots.into_iter().filter(|r| drives.contains(&letter(r))).map(Check::Bin));
         self.drive_outdated = true;
     }
 
@@ -494,9 +568,36 @@ impl Session {
         self.with_tree(|t| self.cleaning.list.covering(t, n).is_some_and(|c| c != n)).unwrap_or(false)
     }
 
-    /// The next folder to read again, once nothing else is running.
-    pub fn next_rescan(&mut self) -> Option<NodeId> {
-        if self.job.is_some() { None } else { self.to_rescan.pop() }
+    /// Compares what was changed with the disk, once nothing else is running.
+    pub fn check_changes(&mut self, platform: &Arc<dyn ScanPlatform>, exclusions: &[String]) {
+        if self.job.is_some() || self.cleaning.is_running() || self.to_check.is_empty() {
+            return;
+        }
+        let list = std::mem::take(&mut self.to_check);
+        let mut paths = Vec::new();
+        let mut unknown = false;
+        {
+            let t = self.read();
+            let known = |p: &WinPath| dsm_core::finds::find(&t, p);
+            for c in list {
+                match c {
+                    Check::Item(p) => paths.push(p),
+                    // Something new shows up in the folder around it.
+                    Check::Around(p) => {
+                        let mut around = std::iter::successors(Some(p), WinPath::parent);
+                        paths.extend(around.find_map(|p| known(&p)).map(|n| t.path(n)));
+                    }
+                    Check::Bin(root) => {
+                        let bin = root.join(b"$Recycle.Bin");
+                        unknown |= known(&bin).is_none();
+                        paths.push(bin);
+                    }
+                }
+            }
+        }
+        // Without the Recycle Bin, the files found and the used space would not add up.
+        self.drive_unknown |= unknown;
+        self.check_on_disk(platform.clone(), paths, exclusions);
     }
 
     pub fn set_map_size(&mut self, w: f32, h: f32) {
@@ -508,7 +609,10 @@ impl Session {
     }
 
     fn read_summary(&mut self) {
-        let done = self.summary.as_ref().is_some_and(|s| !s.cancelled) && !self.is_busy() && !self.drive_outdated;
+        let done = self.summary.as_ref().is_some_and(|s| !s.cancelled)
+            && !self.is_busy()
+            && !self.drive_outdated
+            && !self.drive_unknown;
         let read = self.with_tree(|t| {
             let balance = if done { drive_balance(t) } else { Vec::new() };
             (t.totals(NodeId::TOP), balance, t.skipped().iter().map(|(_, e)| e.path.clone()).collect::<Vec<_>>())

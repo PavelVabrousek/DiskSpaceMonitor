@@ -181,6 +181,9 @@ impl HeldItem for Held<'_> {
     }
     fn recycle(&self, _: &Permit) -> Result<(), RecycleError> {
         let size = self.0.take(&self.1);
+        if self.0.find(r"C:\$Recycle.Bin").is_some() {
+            self.0.file(r"C:\$Recycle.Bin\S-1\$R1", size, 0);
+        }
         let mut bin = self.0.bin.lock().unwrap();
         *bin = BinInfo { size: bin.size + size, items: bin.items + 1 };
         Ok(())
@@ -350,6 +353,7 @@ impl RecycleBin for Disk {
     fn empty(&self, root: &str, _: &Permit) -> Result<(), SysError> {
         assert_eq!(root, r"C:\");
         *self.bin.lock().unwrap() = BinInfo::default();
+        self.take(r"C:\$Recycle.Bin\S-1\$R1");
         Ok(())
     }
 }
@@ -694,6 +698,36 @@ fn cleanup_recycles_after_a_review() {
         let log = std::fs::read_to_string(&t.log).unwrap();
         assert_eq!(log.lines().filter(|l| l.contains("Game")).count(), 2, "{log}");
     }
+}
+
+#[test]
+fn sizes_follow_a_cleanup_without_a_new_scan() {
+    let mut t = Test::new(Theme::Light);
+    t.disk.file(r"C:\$Recycle.Bin\S-1\desktop.ini", 129, 0);
+    t.h.state_mut().scan(vec![WinPath::from(r"C:\")]);
+    t.settle();
+    let drive = t.row("not visible to the scan").unwrap();
+    let small = t.row("$Recycle.Bin, ").unwrap();
+    t.click(&t.row("Program Files, ").unwrap());
+    t.press(Key::ArrowRight);
+    t.collect(&["Game, ", "Editor, "]);
+    // Somebody else deletes this one before the cleanup gets to it.
+    t.disk.take(r"C:\Program Files\Editor");
+    t.click("Move to Recycle Bin");
+    t.until("the check", |t| t.row("Checked on the disk").is_some());
+    assert!(t.row(r"C:\Program Files\Editor: changed since the scan").is_some());
+    t.picture("sizes-light");
+    t.click("Close");
+    assert!(t.row("Game, ").is_none() && t.row("Editor, ").is_none());
+    let full = t.row("$Recycle.Bin, ").unwrap();
+    assert_ne!(full, small, "the Recycle Bin holds the folder now");
+    // Less was found by the size of the other folder, so the figure is there again and differs.
+    assert_ne!(t.row("not visible to the scan").unwrap(), drive);
+
+    t.click("Recycle Bin");
+    t.click("Empty C:\u{2026}");
+    t.click("Empty now");
+    t.until("the smaller bin", |t| t.row("$Recycle.Bin, ") == Some(small.clone()));
 }
 
 #[test]

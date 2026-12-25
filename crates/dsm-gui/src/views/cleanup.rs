@@ -20,7 +20,7 @@ pub enum Request {
     RecycleBin,
 }
 
-pub fn show(ctx: &egui::Context, c: &mut Cleaning, state: &mut ListState) -> Option<Request> {
+pub fn show(ctx: &egui::Context, c: &mut Cleaning, state: &mut ListState, checked: Option<bool>) -> Option<Request> {
     let mut request = None;
     let mut close = false;
     let modal = Modal::new(Id::unique("cleanup")).show(ctx, |ui| {
@@ -60,7 +60,7 @@ pub fn show(ctx: &egui::Context, c: &mut Cleaning, state: &mut ListState) -> Opt
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
             }
             Stage::Done(report) => {
-                let next = result(ui, report, height);
+                let next = result(ui, report, height, checked);
                 match next {
                     Some(Next::Back) => c.stage = Stage::Unchecked,
                     Some(Next::Close) => close = true,
@@ -254,7 +254,7 @@ enum Next {
     Ask(Request),
 }
 
-fn result(ui: &mut Ui, r: &CleanupReport, height: f32) -> Option<Next> {
+fn result(ui: &mut Ui, r: &CleanupReport, height: f32, checked: Option<bool>) -> Option<Next> {
     let p = palette(ui);
     let removed = r.results.iter().filter(|x| x.outcome == Outcome::Removed);
     let (n, bytes) = removed.fold((0usize, 0u64), |(n, b), x| (n + 1, b + x.allocated));
@@ -266,6 +266,11 @@ fn result(ui: &mut Ui, r: &CleanupReport, height: f32) -> Option<Next> {
     ui.label(text::free_change(r.free_change, &change));
     if r.method == Method::Recycle && n > 0 {
         ui.label(text::BIN_HINT);
+    }
+    match checked {
+        Some(true) => _ = ui.label(text::SIZES_UPDATED),
+        Some(false) => _ = ui.label(text::UPDATING_SIZES),
+        None => {}
     }
     let problems = r.results.iter().filter(|x| x.outcome != Outcome::Removed);
     if n < r.results.len() {
