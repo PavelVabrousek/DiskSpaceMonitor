@@ -66,7 +66,7 @@ fn state(t: &Tree, n: NodeId) -> String {
 pub fn write_csv(t: &Tree, out: impl Write) -> io::Result<()> {
     let mut w = csv::Writer::from_writer(out);
     w.write_record(["path", "kind", "logical_bytes", "allocated_bytes", "files", "modified_utc", "state"])?;
-    for n in t.descendants(NodeId::TOP) {
+    for n in t.descendants(NodeId::TOP).filter(|n| !t.has(*n, flag::REMOVED)) {
         let dir = t.has(n, flag::DIR);
         w.write_record([
             t.path(n).to_string(),

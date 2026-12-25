@@ -11,6 +11,8 @@ use dsm_core::path::WinPath;
 use dsm_core::platform::*;
 use dsm_core::protect::{Folders, Places};
 use dsm_core::scan::CancelToken;
+use dsm_core::settings::{self, Settings};
+use dsm_core::tree::SizeMode;
 use dsm_gui::{App, System};
 use eframe::egui::{Key, Modifiers, Theme, vec2};
 use egui_kittest::Harness;
@@ -436,7 +438,7 @@ impl VolumeProvider for Disk {
 
 /// Remembers what the window asked Windows to do.
 #[derive(Default)]
-struct FakeShell(Mutex<Vec<String>>);
+struct FakeShell(Mutex<Vec<String>>, Mutex<Option<String>>);
 
 impl FakeShell {
     fn note(&self, what: &str, path: &WinPath) -> Result<(), SysError> {
@@ -457,6 +459,13 @@ impl Shell for FakeShell {
     }
     fn storage_settings(&self) -> Result<(), SysError> {
         self.note("settings", &WinPath::default())
+    }
+    fn pick_new_file(&self, name: &str, ending: &str) -> Option<WinPath> {
+        self.note(&format!("name {ending}"), &name.into()).unwrap();
+        self.1.lock().unwrap().clone().map(|f| f.as_str().into())
+    }
+    fn local_time(&self, ticks: i64) -> i64 {
+        ticks + 36_000_000_000
     }
     fn pick_folder(&self) -> Option<WinPath> {
         Some(WinPath::from(r"C:\Users\Sam\Videos"))
@@ -1107,4 +1116,129 @@ fn without_rights_the_standard_scan_runs() {
     assert!(t.row("Users, ").is_some());
     assert!(t.row("administrator rights were not granted").is_some());
     t.picture("fast-declined");
+}
+
+#[test]
+fn a_scan_is_saved_opened_and_compared() {
+    let mut t = Test::scanned(Theme::Light);
+    t.click("Saved scans");
+    assert!(t.h.query_by_label("No saved scans yet").is_some());
+    t.click("Save this scan");
+    assert!(t.h.query_by_label("The scan is saved.").is_some());
+    assert_eq!(t.h.query_all_by_label("Open scan").count(), 1);
+    t.picture("scans");
+    t.click("Close");
+
+    // A film is new, one folder is gone, and one file grew.
+    t.disk.file(r"C:\Users\Sam\Videos\Holiday 2026\Lake.mp4", 9000 * MB, 0);
+    t.disk.take(r"C:\Users\Sam\Music");
+    t.disk.take(r"C:\pagefile.sys");
+    t.disk.file(r"C:\pagefile.sys", 4300 * MB, 0);
+    t.click("Rescan");
+    t.click("Saved scans");
+    t.click("Compare");
+    assert!(t.row("compared with").is_some());
+    assert!(t.row("Users, +").is_some());
+    let film = t.row(r"C:\Users\Sam\Videos\Holiday 2026\Lake.mp4, +8.8 GB");
+    assert!(film.is_some(), "the list of files");
+    for name in ["Users, +", "Sam, +", "Videos, +"] {
+        t.h.get_by_label(&t.row(name).unwrap()).click();
+        t.h.step();
+        t.h.key_press(Key::ArrowRight);
+        t.h.step();
+    }
+    assert!(t.row("Holiday 2026, +8.8 GB").is_some());
+    t.picture("compare-light");
+    t.click("What shrank");
+    assert!(t.row("Music, \u{2212}").is_some());
+    t.click("File size");
+    assert!(t.row("compared with").is_some(), "the other size is compared too");
+    t.click("\u{2039} Back");
+    assert!(t.row("compared with").is_none());
+
+    // An opened scan shows the old state and can only be looked at.
+    t.click("Saved scans");
+    t.click("Open scan");
+    assert!(t.row("Saved scan from 20").is_some());
+    for name in ["Users, ", "Sam, "] {
+        t.click(&t.row(name).unwrap());
+        t.h.key_press(Key::ArrowRight);
+        t.h.step();
+        t.settle();
+    }
+    assert!(t.row("Music, ").is_some());
+    let list = t.row("Cleanup list").unwrap();
+    t.click(&list);
+    t.h.key_press(Key::Delete);
+    t.h.step();
+    t.settle();
+    assert_eq!(t.row("Cleanup list").unwrap(), list);
+    assert!(t.disk.find(r"C:\Users\Sam").is_some());
+    t.picture("saved-scan");
+    t.click("Rescan");
+    assert!(t.row("Saved scan from").is_none());
+}
+
+#[test]
+fn exports_never_replace_a_file() {
+    let mut t = Test::scanned(Theme::Light);
+    let folder = t.log.parent().unwrap().to_owned();
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = |name: &str| folder.join(name).to_str().unwrap().to_owned();
+    t.click("Saved scans");
+    for (button, name) in [("Export all items (CSV)…", "all.csv"), ("Export summary (JSON)…", "sum.json")] {
+        t.click(button);
+        assert!(t.row("Exported to").is_none(), "nothing is written without a name");
+        *t.shell.1.lock().unwrap() = Some(path(name));
+        t.click(button);
+        assert!(t.row("Exported to").is_some());
+        let text = std::fs::read_to_string(path(name)).unwrap();
+        assert!(text.contains("hiberfil.sys"));
+        t.click(button);
+        assert!(t.row("exists already and was not changed").is_some());
+        assert_eq!(std::fs::read_to_string(path(name)).unwrap(), text);
+        *t.shell.1.lock().unwrap() = None;
+        t.click(button);
+    }
+    let asked = t.shell.0.lock().unwrap().clone();
+    assert!(asked[0].starts_with("name csv C 20") && asked[0].ends_with(".csv"), "{asked:?}");
+}
+
+#[test]
+fn settings_stay_until_the_next_start() {
+    let log = {
+        let mut t = Test::new(Theme::Light);
+        t.click("File size");
+        t.click("View");
+        t.click("Theme: dark");
+        t.click("View");
+        t.click("Larger text (Ctrl +)");
+        t.until("the settings", |t| t.log.with_file_name("settings.json").exists());
+        let kept = std::env::temp_dir().join(format!("dsm-gui-settings-{}", std::process::id())).join("actions.jsonl");
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        let from = t.log.with_file_name("settings.json");
+        let mut text = std::fs::read_to_string(from).unwrap();
+        text = text.replace("\"exclusions\": []", "\"exclusions\": [\"*.iso\"]");
+        std::fs::write(kept.with_file_name("settings.json"), text).unwrap();
+        kept
+    };
+    let mut t = Test::with_log(Theme::Light, log);
+    let ctx = t.h.ctx.clone();
+    assert!((ctx.zoom_factor() - 1.1).abs() < 0.01);
+    assert!(t.h.query_by_label("1 exclusion applies to every scan").is_some());
+    t.picture("settings");
+    // The test sets its own theme, so only the file shows that this one was kept.
+    let path = t.log.with_file_name("settings.json");
+    let now = Settings::load(&path).unwrap();
+    assert_eq!((now.theme, now.size, now.exclusions.len()), (settings::Theme::Dark, SizeMode::Logical, 1));
+    t.click("Size on disk");
+    t.until("the settings", |_| {
+        Settings::load(&path).is_ok_and(|s| s == Settings { size: SizeMode::Allocated, ..now.clone() })
+    });
+
+    // A damaged file is reported and not replaced without need.
+    std::fs::write(&path, "{").unwrap();
+    let again = Test::with_log(Theme::Light, t.log.clone());
+    assert!(again.row("Read the settings did not work").is_some());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{");
 }

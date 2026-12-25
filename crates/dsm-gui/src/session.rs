@@ -11,12 +11,13 @@ use dsm_core::export::{format_size, format_time};
 use dsm_core::filter::{Filter, TICKS_PER_DAY};
 use dsm_core::path::WinPath;
 use dsm_core::platform::{ScanPlatform, VolumeInfo};
+use dsm_core::saved::About;
 use dsm_core::scan::{CancelToken, Phase, Progress, Scan, ScanError, ScanOptions, ScanSummary, recheck};
 use dsm_core::stats::{Category, DriveBalance, drive_balance};
 use dsm_core::tree::{NodeId, SizeMode, Totals, Tree, flag};
 use eframe::egui::Context;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, PoisonError, RwLockReadGuard, TryLockError};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, TryLockError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -77,6 +78,13 @@ pub struct Session {
     pub folders: Vec<WinPath>,
     /// The drive, if this is a fast scan, and how long reading its file table took.
     pub fast: Option<(VolumeInfo, Duration)>,
+    /// When this was scanned, if it was opened from a file. Then it can only be looked at.
+    pub saved: Option<String>,
+    /// When the scan ended, or was last compared with the disk.
+    taken: i64,
+    saved_fast: bool,
+    /// What was left out.
+    exclusions: Vec<String>,
 
     pub mode: SizeMode,
     pub filter: Filter,
@@ -125,25 +133,56 @@ impl Session {
         exclusions: &[String],
         mode: SizeMode,
     ) -> Result<Self, String> {
-        let exclusions = Exclusions::new(exclusions).map_err(|e| e.to_string())?;
+        let options =
+            ScanOptions { threads: None, exclusions: Exclusions::new(exclusions).map_err(|e| e.to_string())? };
         let cancel = CancelToken::default();
-        let options = ScanOptions { threads: None, exclusions };
         let scan = Scan::start(platform, &folders, options, cancel.clone()).map_err(|e| e.to_string())?;
-        let tree = scan.tree.clone();
+        let mut s = Self::new(ctx, scan.tree.clone(), scan.progress.clone(), cancel, folders, mode);
+        s.job = Some(Job::Scan(scan));
+        s.exclusions = exclusions.to_vec();
+        Ok(s)
+    }
+
+    /// Shows a saved scan. `taken` is the text for the user.
+    pub fn from_saved(ctx: &Context, about: About, tree: Tree, taken: String, mode: SizeMode) -> Self {
+        let folders = tree.roots().map(|(_, r)| r.path.clone()).collect();
+        let tree = Arc::new(RwLock::new(tree));
+        let mut s = Self::new(ctx, tree, Arc::default(), CancelToken::default(), folders, mode);
+        s.summary = Some(crate::scans::summary(&about));
+        s.saved = Some(taken);
+        s.taken = about.taken;
+        s.saved_fast = about.fast;
+        s.exclusions = about.exclusions;
+        s.read_summary();
+        s
+    }
+
+    fn new(
+        ctx: &Context,
+        tree: SharedTree,
+        progress: Arc<Progress>,
+        cancel: CancelToken,
+        folders: Vec<WinPath>,
+        mode: SizeMode,
+    ) -> Self {
         let (zoom, roots) = {
             let t = tree.read().unwrap_or_else(PoisonError::into_inner);
             let roots: Vec<NodeId> = t.roots().map(|r| r.0).collect();
             (if let [one] = roots[..] { one } else { NodeId::TOP }, roots)
         };
-        Ok(Self {
-            progress: scan.progress.clone(),
+        Self {
+            progress,
             tree,
             cancel,
-            job: Some(Job::Scan(scan)),
+            job: None,
             summary: None,
             error: None,
             folders,
             fast: None,
+            saved: None,
+            saved_fast: false,
+            taken: 0,
+            exclusions: Vec::new(),
             mode,
             filter: Filter::default(),
             age: None,
@@ -173,11 +212,35 @@ impl Session {
             drive_outdated: false,
             drive_unknown: false,
             totals: Totals::default(),
-        })
+        }
     }
 
     pub fn is_busy(&self) -> bool {
         self.job.is_some()
+    }
+
+    /// True if items can be removed, excluded or read again.
+    pub fn can_change(&self) -> bool {
+        !self.is_busy() && self.saved.is_none()
+    }
+
+    /// True if there is a complete result.
+    pub fn is_complete(&self) -> bool {
+        !self.is_busy() && self.summary.as_ref().is_some_and(|s| !s.cancelled)
+    }
+
+    /// What a saved scan says about itself.
+    pub fn about(&self) -> About {
+        let s = self.summary.as_ref();
+        let before = self.fast.as_ref().map_or(Duration::ZERO, |f| f.1);
+        About {
+            taken: self.taken,
+            milliseconds: s.map_or(0, |s| (s.elapsed + before).as_millis() as u64),
+            unconfirmed_sizes: s.map_or(0, |s| s.unconfirmed_sizes),
+            fast: self.fast.is_some() || self.saved_fast,
+            exclusions: self.exclusions.clone(),
+            ..Default::default()
+        }
     }
 
     /// Whether the sizes were compared with the disk after the last removal. `None` if that was
@@ -207,7 +270,7 @@ impl Session {
     }
 
     fn check_on_disk(&mut self, platform: Arc<dyn ScanPlatform>, paths: Vec<WinPath>, exclusions: &[String]) {
-        if self.job.is_some() {
+        if !self.can_change() {
             return;
         }
         let exclusions = match Exclusions::new(exclusions) {
@@ -230,8 +293,12 @@ impl Session {
 
     pub fn exclude(&mut self, n: NodeId) {
         // Changing the tree is safe only while no scan works on it.
-        if self.job.is_some() {
+        if !self.can_change() {
             return;
+        }
+        let pattern = Exclusions::exactly(&self.path(n));
+        if !self.exclusions.contains(&pattern) {
+            self.exclusions.push(pattern);
         }
         let parent = self.read().parent(n);
         self.tree.write().unwrap_or_else(PoisonError::into_inner).exclude(n);
@@ -401,6 +468,7 @@ impl Session {
                 Ok(s) => self.drive_outdated &= s.cancelled || !self.to_check.is_empty(),
                 Err(e) => self.error = Some(e.to_string()),
             }
+            self.taken = now();
             self.leave_removed();
             self.after_change();
         } else if self.is_busy() {
@@ -495,6 +563,7 @@ impl Session {
                 self.to_check.push(Check::Item(r.path.clone()));
             }
         }
+        self.taken = now();
         self.check_drives(report.results.iter().map(|r| &r.path));
         self.cleaning.stage = Stage::Done(report);
         self.after_change();
@@ -502,6 +571,10 @@ impl Session {
 
     /// Takes over the result of a backup.
     pub fn backed_up(&mut self, report: &BackupReport) {
+        if self.saved.is_some() {
+            return;
+        }
+        self.taken = now();
         let (mut removed, mut touched) = (Vec::new(), Vec::new());
         for r in &report.results {
             if matches!(r.outcome, BackupOutcome::Moved | BackupOutcome::Partly(_)) {
@@ -552,12 +625,18 @@ impl Session {
 
     /// Reads folders again after a known place was cleaned or files were restored.
     pub fn changed_outside(&mut self, folders: &[WinPath]) {
+        if self.saved.is_some() {
+            return;
+        }
         self.to_check.extend(folders.iter().cloned().map(Check::Around));
         self.check_drives(folders.iter());
     }
 
     /// Reads the Recycle Bins of these drives again, and then their free space.
     pub fn check_drives<'a>(&mut self, items: impl Iterator<Item = &'a WinPath>) {
+        if self.saved.is_some() {
+            return;
+        }
         let roots: Vec<WinPath> =
             self.read().roots().filter(|(_, r)| r.is_volume_root).map(|(_, r)| r.path.clone()).collect();
         let letter = |p: &WinPath| p.as_bytes().first().map(u8::to_ascii_uppercase);

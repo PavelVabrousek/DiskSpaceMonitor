@@ -113,6 +113,14 @@ impl Shell for Windows {
         shell::pick_folder()
     }
 
+    fn pick_new_file(&self, name: &str, ending: &str) -> Option<WinPath> {
+        shell::pick_new_file(name, ending)
+    }
+
+    fn local_time(&self, ticks: i64) -> i64 {
+        shell::local_time(ticks).unwrap_or(ticks)
+    }
+
     fn storage_settings(&self) -> Result<(), SysError> {
         shell::open(&WinPath::from("ms-settings:storagesense"))
     }

@@ -2,7 +2,7 @@
 
 use crate::cleanup::Permit;
 use crate::path::WinPath;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::ops::Range;
 
@@ -157,7 +157,7 @@ pub trait FileProbe: Send + Sync {
     fn probe(&self, path: &WinPath) -> Result<FileFacts, SysError>;
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DriveKind {
     Fixed,
@@ -168,7 +168,7 @@ pub enum DriveKind {
     Unknown,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VolumeInfo {
     /// Where the volume is mounted, such as `C:\`.
     pub root: String,
@@ -350,6 +350,11 @@ pub trait Shell: Send + Sync {
     fn properties(&self, path: &WinPath) -> Result<(), SysError>;
     /// Asks the user for a folder. `None` if they cancelled.
     fn pick_folder(&self) -> Option<WinPath>;
+    /// Asks for the name of a new file. `ending` is an extension without the dot. The file may
+    /// exist, so whoever creates it must not replace anything.
+    fn pick_new_file(&self, name: &str, ending: &str) -> Option<WinPath>;
+    /// The time the clock on the wall showed at a moment, in the same units.
+    fn local_time(&self, ticks: i64) -> i64;
     /// Opens the page of the Windows settings that cleans up after updates.
     fn storage_settings(&self) -> Result<(), SysError>;
 }

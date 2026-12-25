@@ -5,10 +5,12 @@ pub mod bars;
 pub mod bin;
 pub mod choose;
 pub mod cleanup;
+pub mod compare;
 pub mod fast;
 pub mod largest;
 pub mod map;
 pub mod reclaim;
+pub mod scans;
 pub mod start;
 pub mod tree;
 pub mod types;
@@ -54,7 +56,7 @@ pub fn item_menu(ui: &mut Ui, s: &mut Session, n: NodeId, out: &mut Vec<Action>)
     choice(ui, text::COPY_PATH, true, Action::CopyPath(n));
     choice(ui, text::PROPERTIES, true, Action::Properties(n));
     ui.separator();
-    let idle = !s.is_busy();
+    let idle = s.can_change();
     let listed = s.cleaning.contains(n);
     let label = if listed { text::TAKE_OFF } else { text::ADD_TO_LIST };
     choice(ui, label, idle && !item.is_root, Action::Cleanup(n));
@@ -89,6 +91,8 @@ pub struct ListState {
     height: f32,
     /// Gives the keyboard to the list when it is drawn next.
     pub take_focus: bool,
+    /// A row to bring into view when the list is drawn next.
+    pub show_next: Option<usize>,
 }
 
 impl ListState {
@@ -120,7 +124,7 @@ pub fn list(
     }
     ui.spacing_mut().item_spacing = Vec2::ZERO;
     let mut scroll = ScrollArea::vertical().id_salt(id).auto_shrink(false);
-    if let Some(i) = reveal {
+    if let Some(i) = reveal.or(state.show_next.take()) {
         let top = i as f32 * ROW;
         if top < state.offset || top + ROW > state.offset + state.height {
             // Moving by one row scrolls by one row. A jump puts the row in the middle.

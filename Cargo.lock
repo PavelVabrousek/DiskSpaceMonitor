@@ -891,6 +891,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "csv",
+ "flate2",
  "globset",
  "serde",
  "serde_json",

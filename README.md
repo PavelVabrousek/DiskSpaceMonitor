@@ -2,7 +2,7 @@
 
 A local Windows app, written in Rust, that shows which folders and file types use the space on a disk and helps to reclaim it safely. It makes no network requests.
 
-**Status:** milestone 6 of 7. The window shows what uses the space, finds duplicates and other things that can go, and removes what you choose after a review, on request with a checked backup on another drive.
+**Status:** all 7 planned milestones are built. The window shows what uses the space, finds duplicates and other things that can go, and removes what you choose after a review, on request with a checked backup on another drive. Scans can be saved and compared to show what grew.
 
 ## Use the window
 
@@ -68,6 +68,20 @@ Choose "Back up…" in the cleanup list, and pick a drive or a folder. External 
 
 A backup does not include access rights, links, or additional data streams of a file. Items with links or such streams are copied, but their originals stay. Files that Windows encrypts for you (EFS) are stored without that encryption, and the app says so before it starts.
 
+## See what grew
+
+Open "Saved scans" and choose "Save this scan". Later, scan the same drive again and choose "Compare" beside the saved one.
+
+- The comparison shows folders with their size before, after and the change, and the files with the largest changes. Switch between what grew and what shrank.
+- It says so when the two scans cannot be compared fully: other exclusions, a fast and a standard scan, folders that one of them could not read, or another drive under the same letter.
+- "Open scan" shows a saved scan again. It is only for viewing: nothing can be removed from it, because the disk may have changed since.
+- Saved scans hold names, sizes and dates, never contents. They stay in `%LOCALAPPDATA%\DiskSpaceMonitor\scans` until you delete them; "Open folder" takes you there. A damaged file is refused.
+- The same dialog exports all items as CSV or a summary as JSON. An existing file is never replaced.
+
+## Settings
+
+The app remembers the size it shows, the theme, the text size and the exclusions in `%LOCALAPPDATA%\DiskSpaceMonitor\settings.json`. The start page says when exclusions apply. Delete the file to start with the defaults.
+
 ## Use the command line
 
 ```
@@ -76,6 +90,8 @@ dsm scan C:\
 dsm scan C:\Users D:\ --depth 3 --exclude *.iso --exclude C:\Users\me\Games
 dsm scan C:\ --fast
 dsm scan C:\ --json report.json --csv items.csv
+dsm scan C:\ --save monday.dsmscan
+dsm compare monday.dsmscan friday.dsmscan
 ```
 
 `dsm` never changes or deletes files. Reports are written only to new files. Ctrl+C stops a scan and shows what was found so far. Only `--fast` needs a terminal with administrator rights; without them, the standard scan runs. `dsm scan --help` lists all options.
@@ -92,7 +108,7 @@ dsm scan C:\ --json report.json --csv items.csv
 
 | Crate | Purpose |
 | --- | --- |
-| `crates/dsm-core` | Disk model, scanner, statistics, exports, cleanup rules. No Windows calls, no `unsafe` |
+| `crates/dsm-core` | Disk model, scanner, statistics, exports, saved scans, comparison, cleanup rules. No Windows calls, no `unsafe` |
 | `crates/dsm-windows` | All Windows calls and all `unsafe` code |
 | `crates/dsm-gui` | The window. It only draws; all work runs on other threads |
 | `crates/dsm-cli` | The `dsm` command |
