@@ -4,6 +4,7 @@
 //! that changes the tree. Queues are limited, so workers wait when the writer falls behind.
 
 use crate::exclude::Exclusions;
+use crate::finds::find;
 use crate::path::WinPath;
 use crate::platform::*;
 use crate::tree::{LinkGroup, NodeId, SizeMode, TooLarge, Tree, flag};
@@ -194,6 +195,105 @@ pub fn rescan(
     Ok(summary)
 }
 
+/// Compares single items with the disk, without a new scan: what is gone leaves the tree, a
+/// file gets its current size, and a folder is read again. Ends with the current free space
+/// of the drives. Paths that the tree does not contain are ignored.
+pub fn recheck(
+    platform: &dyn ScanPlatform,
+    tree: &RwLock<Tree>,
+    paths: &[WinPath],
+    options: &ScanOptions,
+    progress: &Progress,
+    cancel: &CancelToken,
+) -> Result<ScanSummary, ScanError> {
+    let start = Instant::now();
+    let mut unconfirmed_sizes = 0;
+    let mut failed = None;
+    // Items of one folder follow each other, so the folder is listed only once.
+    let mut paths = paths.to_vec();
+    paths.sort_by_cached_key(|p| (p.parent(), p.clone()));
+    paths.dedup();
+    let mut listed: Option<(WinPath, Result<Listing, SysError>)> = None;
+    for path in &paths {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let Some((n, flags, root)) = ({
+            let t = read(tree);
+            find(&t, path).and_then(|n| Some((n, t.flags(n), t.root_of(n)?.path.clone())))
+        }) else {
+            continue;
+        };
+        if flags & (flag::EXCLUDED | flag::CLOUD_ONLY) != 0 {
+            continue;
+        }
+        // One folder that cannot be read does not keep the others from being checked.
+        let mut again = || match rescan(platform, tree, n, options, progress, cancel) {
+            Ok(s) => unconfirmed_sizes += s.unconfirmed_sizes,
+            Err(e) => failed = Some(e),
+        };
+        let around = path.parent().filter(|_| !root.is_within(path));
+        let Some(around) = around else {
+            again();
+            continue;
+        };
+        if listed.as_ref().is_none_or(|(p, _)| *p != around) {
+            let mut l = Listing::default();
+            let r = platform.read_dir(&around, &|| cancel.is_cancelled(), &mut l).map(|()| l);
+            listed = Some((around.clone(), r));
+            if cancel.is_cancelled() {
+                break;
+            }
+        }
+        let is_dir = flags & flag::DIR != 0;
+        let is_link = flags & flag::LINK != 0;
+        match listed.as_ref().map(|(_, r)| r) {
+            Some(Ok(l)) => {
+                let same = |e: &&RawEntry| l.name(e) == path.name();
+                // Letter case may have changed.
+                let alike = |e: &&RawEntry| around.join(l.name(e)).is_within(path);
+                match l.entries.iter().find(same).or_else(|| l.entries.iter().find(alike)) {
+                    None => write(tree).remove(&[n]),
+                    Some(e) if e.is_link() || is_link || e.is_dir() != is_dir => {}
+                    Some(_) if is_dir => again(),
+                    Some(e) => {
+                        let mut e = e.clone();
+                        // The folder does not always know how much space such files use.
+                        if e.attributes & (ATTR_SPARSE | ATTR_COMPRESSED) != 0
+                            && !e.is_cloud_only()
+                            && let Ok(f) = platform.probe(path)
+                        {
+                            (e.logical, e.allocated) = (f.logical, f.allocated);
+                        }
+                        write(tree).update_file(n, &e);
+                    }
+                }
+            }
+            // The folder around it is gone too, unless the whole drive was unplugged.
+            Some(Err(e)) if matches!(e.code, 2 | 3) => {
+                platform.resolve_root(&root).map_err(ScanError::Root)?;
+                write(tree).remove(&[n]);
+            }
+            _ if is_dir && !is_link => again(),
+            _ => {}
+        }
+    }
+    refresh_volumes(platform, tree);
+    progress.phase.store(2, Relaxed);
+    let summary = ScanSummary { cancelled: cancel.is_cancelled(), elapsed: start.elapsed(), unconfirmed_sizes };
+    failed.map_or(Ok(summary), Err)
+}
+
+/// Free space may have changed since the scan started; compare with the newest figures.
+fn refresh_volumes(platform: &dyn ScanPlatform, tree: &RwLock<Tree>) {
+    let roots: Vec<WinPath> = read(tree).roots().map(|(_, r)| r.path.clone()).collect();
+    for (i, p) in roots.iter().enumerate() {
+        if let Ok(info) = platform.resolve_root(p) {
+            write(tree).refresh_volume(i, info);
+        }
+    }
+}
+
 fn run(
     platform: &dyn ScanPlatform,
     tree: &RwLock<Tree>,
@@ -206,13 +306,7 @@ fn run(
     progress.phase.store(1, Relaxed);
     let unconfirmed_sizes = confirm_sizes(platform, tree, cancel, options, None)?;
     write(tree).sort_skipped();
-    // Free space may have changed during the scan; compare with the newest figures.
-    let roots: Vec<WinPath> = read(tree).roots().map(|(_, r)| r.path.clone()).collect();
-    for (i, p) in roots.iter().enumerate() {
-        if let Ok(info) = platform.resolve_root(p) {
-            write(tree).refresh_volume(i, info);
-        }
-    }
+    refresh_volumes(platform, tree);
     progress.phase.store(2, Relaxed);
     Ok(ScanSummary { cancelled: cancel.is_cancelled(), elapsed: start.elapsed(), unconfirmed_sizes })
 }

@@ -154,7 +154,7 @@ fn check_totals(t: &Tree) {
         want.unread += u64::from(t.has(n, flag::UNREAD));
         for c in t.descendants(n) {
             want.unread += u64::from(t.has(c, flag::UNREAD));
-            if t.has(c, flag::LINK | flag::EXCLUDED) {
+            if t.has(c, flag::LINK | flag::EXCLUDED | flag::REMOVED) {
                 continue;
             }
             if t.has(c, flag::DIR) {
@@ -360,6 +360,32 @@ fn rescan_replaces_one_folder_and_corrects_everything_above() {
     assert!(!t.has(find(&t, r"C:\b\link"), flag::HARD_LINK));
     assert!(t.skipped().is_empty());
     assert_eq!(t.path(a).to_string(), r"C:\a");
+}
+
+#[test]
+fn recheck_corrects_single_items_without_a_new_scan() {
+    let d = FakeDisk::new();
+    d.dir(r"C:\a").file(r"C:\a\gone", 100, 1).file(r"C:\a\grown", 10, 2).file(r"C:\a\same", 1, 3);
+    d.dir(r"C:\a\folder").file(r"C:\a\folder\old", 1000, 4);
+    d.dir(r"C:\a\lost").file(r"C:\a\lost\x", 5000, 5);
+    d.dir(r"C:\b").file(r"C:\b\keep", 7, 6);
+    let r = scan(d);
+
+    r.disk.items.lock().unwrap().retain(|k, _| !k.starts_with(r"C:\a\gone") && !k.starts_with(r"C:\a\lost"));
+    r.disk.file(r"C:\a\grown", 9000, 2).file(r"C:\a\folder\new", 2000, 7);
+    r.disk.read.lock().unwrap().clear();
+    let go = |paths: &[&str]| {
+        let paths: Vec<WinPath> = paths.iter().map(|p| (*p).into()).collect();
+        recheck(&*r.disk, &r.tree, &paths, &ScanOptions::default(), &Progress::default(), &CancelToken::default())
+    };
+    // Something inside a folder that is gone, and something the scan never saw.
+    go(&[r"C:\a\gone", r"C:\a\grown", r"C:\a\lost\x", r"C:\a\lost", r"C:\a\folder", r"C:\never\seen"]).unwrap();
+    assert!(!r.disk.read.lock().unwrap().iter().any(|p| p == r"C:\" || p == r"C:\b"), "read more than needed");
+    let t = r.tree.read().unwrap();
+    check_totals(&t);
+    let all = t.totals(NodeId::TOP);
+    assert_eq!((all.logical, all.files, all.folders), (9000 + 1 + 1000 + 2000 + 7, 5, 4));
+    assert!(dsm_core::finds::find(&t, &r"C:\a\lost".into()).is_none());
 }
 
 #[test]

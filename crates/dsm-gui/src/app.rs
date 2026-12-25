@@ -58,7 +58,7 @@ enum Message {
     Reviewed(u64, Option<ReviewedPlan>),
     Cleaned(CleanupReport),
     Bins(bin::Bins),
-    Emptied(Option<String>),
+    Emptied(Option<String>, Vec<WinPath>),
     Unfinished(Vec<Line>),
     Searched(u64, Option<Duplicates>),
     Finds(u64, u64, Finds),
@@ -225,7 +225,8 @@ impl App {
                 }
                 Ok(())
             };
-            Some(Message::Emptied(run().err()))
+            let drives = which.iter().map(|(root, _)| root.as_str().into()).collect();
+            Some(Message::Emptied(run().err(), drives))
         });
     }
 
@@ -246,7 +247,10 @@ impl App {
                     self.load_bins();
                 }
                 Message::Bins(b) => self.bins.bins = Some(b),
-                Message::Emptied(problem) => {
+                Message::Emptied(problem, drives) => {
+                    if let Some(s) = &mut self.session {
+                        s.check_drives(drives.iter());
+                    }
                     self.bins.message = problem;
                     self.load_bins();
                 }
@@ -670,10 +674,11 @@ impl App {
 
     /// The cleanup list, the Recycle Bin and the notice about an interrupted cleanup.
     fn dialogs(&mut self, ctx: &Context) {
+        let checked = self.session.as_ref().and_then(Session::sizes_checked);
         if let Some(s) = &mut self.session
             && s.cleaning.open
         {
-            match cleanup::show(ctx, &mut s.cleaning, &mut self.review) {
+            match cleanup::show(ctx, &mut s.cleaning, &mut self.review, checked) {
                 Some(cleanup::Request::Review) => {
                     let work = s.cleaning.start_review(&self.system, &s.tree, s.reclaim.found.clone());
                     self.in_background(move || {
@@ -837,9 +842,7 @@ impl eframe::App for App {
         let mut choices = Vec::new();
         if let Some(s) = &mut self.session {
             s.update(&ctx);
-            if let Some(n) = s.next_rescan() {
-                s.rescan(self.system.disk.clone(), n, &self.exclusions);
-            }
+            s.check_changes(&self.system.disk, &self.exclusions);
         }
         self.keys(ui, &mut actions);
         Panel::top("toolbar").frame(bar).show(ui, |ui| self.toolbar(ui));

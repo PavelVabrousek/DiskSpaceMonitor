@@ -28,7 +28,10 @@ What the app guarantees:
 - Right before each item is touched, its size, time and ID are compared with the scan once more. A folder is skipped if anything in it is new, missing or different.
 - Junctions and symbolic links are never followed. Folders with online-only files are not removed, because that would also remove the online copy.
 - An item that Windows cannot recycle stays where it is.
+- An item counts as removed only after the app looked again and it is gone from its place.
 - Every step is written to `%LOCALAPPDATA%\DiskSpaceMonitor\actions.jsonl` before and after it happens.
+
+After every removal the sizes correct themselves, without a new scan. The app reads again only what it touched, the Recycle Bin and the free space of the drive. Changes that other programs make show up after a rescan (F5 for the selected folder).
 
 ## Free up space
 

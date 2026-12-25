@@ -56,6 +56,8 @@ pub enum Problem {
     BadCopy,
     /// The copy in the backup is gone or was changed.
     CopyMissing,
+    /// Windows reported success, but the item is still in its place, or nobody can tell.
+    NotGone,
     /// The action log could not be written, so nothing was touched.
     Log(String),
     System(SysError),
@@ -79,6 +81,7 @@ impl fmt::Display for Problem {
             Self::LinkNotCopied => "a link, which a backup does not include",
             Self::BadCopy => "the copy was not the same when it was read back from the drive",
             Self::CopyMissing => "its copy in the backup is missing or was changed",
+            Self::NotGone => "Windows reported it as removed, but it is not gone; a program may still use it",
             Self::Log(e) => return write!(f, "the action log could not be written: {e}"),
             // 32: open in another program. 33: a part is locked.
             Self::System(e) if matches!(e.code, 32 | 33) => "in use by another program",
@@ -775,13 +778,24 @@ fn remove(i: &PlanItem, method: Method, tools: &Tools<'_>) -> Outcome {
         },
     };
     let permit = Permit(());
-    match method {
+    let outcome = match method {
         Method::Recycle => match held.recycle(&permit) {
             Ok(()) => Outcome::Removed,
             Err(RecycleError::WouldDelete) => Outcome::Skipped(Problem::CannotRecycle),
             Err(RecycleError::System(e)) => Outcome::Skipped(system(e)),
         },
         Method::Delete => delete(i, &*held, tools, &permit),
+    };
+    // A deleted item can stay visible until the last handle to it is closed.
+    drop(held);
+    if outcome == Outcome::Removed && !is_gone(i, tools.remover) { Outcome::Skipped(Problem::NotGone) } else { outcome }
+}
+
+/// Looks at the disk again. A program may have created something new in the same place.
+fn is_gone(i: &PlanItem, remover: &dyn Remover) -> bool {
+    match remover.hold(&i.path, Purpose::Look) {
+        Ok(h) => !i.expected.fits(h.facts()),
+        Err(e) => system(e) == Problem::Missing,
     }
 }
 

@@ -130,6 +130,33 @@ fn recycles_folders_with_read_only_files() {
 }
 
 #[test]
+fn sizes_are_corrected_without_a_new_scan() {
+    let s = Sandbox::new();
+    let (gone, grown) = (s.file("gone.txt"), s.file("grown.txt"));
+    let (folder, inside) = (s.file(r"folder\a.txt"), s.file(r"part\b.txt"));
+    s.file(r"part\c.txt");
+    s.file("same.txt");
+    let scan = || {
+        let options = ScanOptions::default();
+        let x = Scan::start(Arc::new(Windows), &[wide(&s.0)], options, CancelToken::default()).unwrap();
+        let tree = x.tree.clone();
+        x.wait().unwrap();
+        tree
+    };
+    let tree = scan();
+    fs::remove_file(&gone).unwrap();
+    fs::remove_file(&inside).unwrap();
+    fs::remove_dir_all(folder.parent().unwrap()).unwrap();
+    fs::write(&grown, vec![1; 300_000]).unwrap();
+    let paths = [&gone, &grown, folder.parent().unwrap(), inside.parent().unwrap()].map(|p: &Path| wide(p));
+    let (options, cancel) = (ScanOptions::default(), CancelToken::default());
+    recheck(&Windows, &tree, &paths, &options, &Progress::default(), &cancel).unwrap();
+    let (new, fresh) = (tree.read().unwrap().totals(NodeId::TOP), scan().read().unwrap().totals(NodeId::TOP));
+    assert_eq!(new, fresh);
+    assert_eq!((new.files, new.logical), (3, 320_000));
+}
+
+#[test]
 fn deletes_read_only_files_and_leaves_link_targets() {
     let s = Sandbox::new();
     let (kept, read_only) = (s.file(r"kept\important.txt"), s.file(r"old\read-only.txt"));
